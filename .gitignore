@@ -1,0 +1,15 @@
+/target
+*.pdb
+*.tmp
+*.old
+*.res
+*.log
+Thumbs.db
+.DS_Store
+/update.json
+
+# Local WireGuard profiles and app state
+*.conf
+/settings.json
+/logs/
+/rotas/

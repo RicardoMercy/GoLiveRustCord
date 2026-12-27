@@ -1,0 +1,582 @@
+use sha2::{Digest, Sha256};
+use std::collections::BTreeSet;
+use std::net::{IpAddr, ToSocketAddrs};
+use std::path::Path;
+
+const PROTON_DEFAULT_IPV6_ADDR: &str = "2a07:b944::2:2/128";
+const DEFAULT_MTU: u16 = 1380;
+const DEFAULT_KEEPALIVE: u16 = 10;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParsedEndpoint {
+    pub host: String,
+    pub port: u16,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SanitizeOptions {
+    pub tunnel_ipv6: bool,
+    pub mtu: Option<u16>,
+    pub keepalive: Option<u16>,
+    /// IPs/CIDRs excluded from the tunnel via `#@ws:DisallowedIPs` (Discord Gateway/API only).
+    /// NEVER exclude `*.discord.media` because Go Live streams share those IPs.
+    pub disallowed_ips: Option<String>,
+}
+
+impl Default for SanitizeOptions {
+    fn default() -> Self {
+        Self {
+            tunnel_ipv6: false,
+            mtu: Some(DEFAULT_MTU),
+            keepalive: Some(DEFAULT_KEEPALIVE),
+            disallowed_ips: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct DisallowedIpResolution {
+    pub cidr_list: Option<String>,
+    pub resolved_count: usize,
+    pub failed_hosts: Vec<String>,
+}
+
+/// Validates and formats WireSock AllowedApps without duplicates or unsafe characters.
+pub fn format_allowed_apps(paths: &[String]) -> Result<String, String> {
+    let mut seen = BTreeSet::new();
+    let mut values = Vec::new();
+    for raw in paths {
+        let value = raw.trim();
+        if value.is_empty() {
+            continue;
+        }
+        if value.contains(['\r', '\n', ',', '\0']) {
+            return Err(format!("Caminho incompatível com AllowedApps: {value}"));
+        }
+        let key = value.to_ascii_lowercase();
+        if seen.insert(key) {
+            values.push(value.to_string());
+        }
+    }
+    if values.is_empty() {
+        Ok("rustcord.exe".to_string())
+    } else {
+        Ok(values.join(", "))
+    }
+}
+
+/// Strictly isolates AllowedApps to RustCord only (never touches Discord.exe/Vesktop.exe/Update.exe).
+pub fn rustcord_allowed_apps(exe_path: Option<&Path>) -> Vec<String> {
+    let mut apps = Vec::new();
+    if let Some(exe) = exe_path {
+        let full = exe.to_string_lossy().to_string();
+        if !full.trim().is_empty() {
+            apps.push(full);
+        }
+        if let Some(name) = exe.file_name().and_then(|n| n.to_str()) {
+            apps.push(name.to_string());
+        }
+    }
+    if apps.is_empty() {
+        apps.push("rustcord.exe".to_string());
+    }
+    apps
+}
+
+pub fn parse_endpoint(raw: &str) -> Option<ParsedEndpoint> {
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('#') {
+            continue;
+        }
+        let Some((k, v)) = trimmed.split_once('=') else {
+            continue;
+        };
+        if !k.trim().eq_ignore_ascii_case("endpoint") {
+            continue;
+        }
+        let val = v.trim();
+        if let Some(rest) = val.strip_prefix('[') {
+            let (host, port_part) = rest.split_once("]:")?;
+            let port: u16 = port_part.trim().parse().ok()?;
+            return Some(ParsedEndpoint {
+                host: host.to_string(),
+                port,
+            });
+        }
+        let (host, port_str) = val.rsplit_once(':')?;
+        let port: u16 = port_str.trim().parse().ok()?;
+        let host = host.trim();
+        if host.is_empty() {
+            return None;
+        }
+        return Some(ParsedEndpoint {
+            host: host.to_string(),
+            port,
+        });
+    }
+    None
+}
+
+pub fn parse_profile_name(raw: &str) -> Option<String> {
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        let Some(rest) = trimmed.strip_prefix('#') else {
+            continue;
+        };
+        let rest = rest.trim();
+        let rest = rest.strip_prefix('-').map(str::trim).unwrap_or(rest);
+        for prefix in ["Servidor:", "Server:", "Name:", "Nome:"] {
+            if rest.len() >= prefix.len() && rest[..prefix.len()].eq_ignore_ascii_case(prefix) {
+                let v = rest[prefix.len()..].trim();
+                if !v.is_empty() {
+                    return Some(v.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+pub fn config_contains_dangerous_hooks(raw: &str) -> bool {
+    raw.lines().any(|line| {
+        let lower = line.trim().to_ascii_lowercase();
+        ["preup", "postup", "predown", "postdown", "saveconfig"]
+            .iter()
+            .any(|k| is_key_directive(&lower, k) || is_ws_directive(&lower, k))
+    })
+}
+
+pub fn validate_wireguard_config(raw: &str) -> Result<ParsedEndpoint, String> {
+    let cleaned = raw.trim_start_matches('\u{feff}');
+    let mut has_interface = false;
+    let mut has_peer = false;
+    let mut has_private_key = false;
+    let mut has_public_key = false;
+
+    for line in cleaned.lines() {
+        let t = line.trim();
+        if t.eq_ignore_ascii_case("[Interface]") {
+            has_interface = true;
+        } else if t.eq_ignore_ascii_case("[Peer]") {
+            has_peer = true;
+        } else if let Some((k, v)) = t.split_once('=') {
+            let key = k.trim();
+            let val = v.trim();
+            if key.eq_ignore_ascii_case("PrivateKey") && !val.is_empty() {
+                has_private_key = true;
+            } else if key.eq_ignore_ascii_case("PublicKey") && !val.is_empty() {
+                has_public_key = true;
+            }
+        }
+    }
+
+    if !has_interface || !has_peer {
+        return Err("Arquivo .conf inválido: faltam seções [Interface] e/ou [Peer].".to_string());
+    }
+    if !has_private_key {
+        return Err("Arquivo .conf inválido: PrivateKey ausente.".to_string());
+    }
+    if !has_public_key {
+        return Err("Arquivo .conf inválido: PublicKey ausente.".to_string());
+    }
+    parse_endpoint(cleaned)
+        .ok_or_else(|| "Arquivo .conf inválido: Endpoint host:porta ausente ou inválido.".to_string())
+}
+
+/// Sanitizes a WireGuard profile for WireSock split-tunneling:
+/// 1. Strips PreUp/PostUp/PreDown/PostDown/SaveConfig.
+/// 2. Strips DNS = ... (preserves Windows DNS).
+/// 3. Places a single `#@ws:AllowedApps` and optional `#@ws:DisallowedIPs` INSIDE `[Peer]`.
+/// 4. Sets MTU and PersistentKeepalive.
+/// 5. Controls IPv6 (`::/0` and Proton IPv6 address) according to `opts.tunnel_ipv6`.
+pub fn sanitize_wireguard_config(
+    raw: &str,
+    allowed_apps: &str,
+    opts: &SanitizeOptions,
+) -> Result<String, String> {
+    validate_wireguard_config(raw)?;
+    if allowed_apps.trim().is_empty() || allowed_apps.contains(['\r', '\n', '\0']) {
+        return Err("AllowedApps inválido.".to_string());
+    }
+
+    let cleaned = raw.trim_start_matches('\u{feff}');
+    let mut section = "";
+    let mut out_lines: Vec<String> = Vec::new();
+    let mut has_mtu = false;
+    let mut has_keepalive = false;
+    let mut has_allowed_ips = false;
+
+    for raw_line in cleaned.lines() {
+        let trimmed = raw_line.trim();
+        let lower = trimmed.to_ascii_lowercase();
+
+        if is_key_directive(&lower, "allowedapps")
+            || is_ws_directive(&lower, "allowedapps")
+            || is_key_directive(&lower, "disallowedips")
+            || is_ws_directive(&lower, "disallowedips")
+        {
+            continue;
+        }
+        if ["preup", "postup", "predown", "postdown", "saveconfig"]
+            .iter()
+            .any(|k| is_key_directive(&lower, k) || is_ws_directive(&lower, k))
+        {
+            continue;
+        }
+        if is_key_directive(&lower, "dns") {
+            continue;
+        }
+
+        if trimmed.eq_ignore_ascii_case("[Interface]") {
+            section = "interface";
+            out_lines.push("[Interface]".to_string());
+            continue;
+        }
+        if trimmed.eq_ignore_ascii_case("[Peer]") {
+            if section == "interface" && !has_mtu {
+                if let Some(mtu) = opts.mtu {
+                    insert_before_trailing_blanks(&mut out_lines, format!("MTU = {mtu}"));
+                    has_mtu = true;
+                }
+            }
+            section = "peer";
+            out_lines.push("[Peer]".to_string());
+            continue;
+        }
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            section = "other";
+            out_lines.push(raw_line.to_string());
+            continue;
+        }
+
+        if section == "interface" {
+            if is_key_directive(&lower, "address") {
+                if let Some((_, val)) = raw_line.split_once('=') {
+                    let adjusted = adjust_address_ipv6(val.trim(), opts.tunnel_ipv6);
+                    out_lines.push(format!("Address = {adjusted}"));
+                    continue;
+                }
+            }
+            if is_key_directive(&lower, "mtu") {
+                has_mtu = true;
+                if let Some(mtu) = opts.mtu {
+                    out_lines.push(format!("MTU = {mtu}"));
+                } else {
+                    out_lines.push(raw_line.to_string());
+                }
+                continue;
+            }
+        }
+
+        if section == "peer" {
+            if is_key_directive(&lower, "allowedips") {
+                has_allowed_ips = true;
+                if let Some((_, val)) = raw_line.split_once('=') {
+                    let adjusted = adjust_allowed_ips_ipv6(val.trim(), opts.tunnel_ipv6);
+                    out_lines.push(format!("AllowedIPs = {adjusted}"));
+                    continue;
+                }
+            }
+            if is_key_directive(&lower, "persistentkeepalive") {
+                has_keepalive = true;
+                if let Some(ka) = opts.keepalive {
+                    out_lines.push(format!("PersistentKeepalive = {ka}"));
+                } else {
+                    out_lines.push(raw_line.to_string());
+                }
+                continue;
+            }
+        }
+
+        out_lines.push(raw_line.to_string());
+    }
+
+    let peer_idx = out_lines
+        .iter()
+        .position(|l| l.trim().eq_ignore_ascii_case("[Peer]"))
+        .ok_or_else(|| "Seção [Peer] não encontrada.".to_string())?;
+    let mut end_idx = out_lines
+        .iter()
+        .enumerate()
+        .skip(peer_idx + 1)
+        .find(|(_, l)| l.trim().starts_with('['))
+        .map(|(i, _)| i)
+        .unwrap_or(out_lines.len());
+    while end_idx > peer_idx + 1 && out_lines[end_idx - 1].trim().is_empty() {
+        end_idx -= 1;
+    }
+
+    if !has_allowed_ips {
+        let ips = if opts.tunnel_ipv6 {
+            "0.0.0.0/0, ::/0"
+        } else {
+            "0.0.0.0/0"
+        };
+        out_lines.insert(end_idx, format!("AllowedIPs = {ips}"));
+        end_idx += 1;
+    }
+    if !has_keepalive {
+        if let Some(ka) = opts.keepalive {
+            out_lines.insert(end_idx, format!("PersistentKeepalive = {ka}"));
+            end_idx += 1;
+        }
+    }
+
+    out_lines.insert(end_idx, format!("#@ws:AllowedApps = {allowed_apps}"));
+    end_idx += 1;
+    if let Some(ref disallowed) = opts.disallowed_ips {
+        let trimmed = disallowed.trim();
+        if !trimmed.is_empty() && !trimmed.contains(['\r', '\n', '\0']) {
+            out_lines.insert(end_idx, format!("#@ws:DisallowedIPs = {trimmed}"));
+        }
+    }
+
+    let mut result = out_lines.join("\r\n");
+    result.push_str("\r\n");
+    Ok(result)
+}
+
+fn insert_before_trailing_blanks(lines: &mut Vec<String>, new_line: String) {
+    let mut pos = lines.len();
+    while pos > 0 && lines[pos - 1].trim().is_empty() {
+        pos -= 1;
+    }
+    lines.insert(pos, new_line);
+}
+
+fn is_key_directive(lower_trimmed: &str, key: &str) -> bool {
+    let Some(rest) = lower_trimmed.strip_prefix(key) else {
+        return false;
+    };
+    rest.trim_start().starts_with('=')
+}
+
+fn is_ws_directive(lower_trimmed: &str, key: &str) -> bool {
+    let Some(rest) = lower_trimmed.strip_prefix("#@ws:") else {
+        return false;
+    };
+    is_key_directive(rest.trim_start(), key)
+}
+
+fn adjust_address_ipv6(val: &str, tunnel_ipv6: bool) -> String {
+    let mut parts: Vec<String> = val
+        .split(',')
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if tunnel_ipv6 {
+        if !parts.iter().any(|p| p.contains(':')) && parts.iter().any(|p| p.starts_with("10.2.0.")) {
+            parts.push(PROTON_DEFAULT_IPV6_ADDR.to_string());
+        }
+    } else {
+        parts.retain(|p| !p.contains(':'));
+    }
+    if parts.is_empty() {
+        val.to_string()
+    } else {
+        parts.join(", ")
+    }
+}
+
+fn adjust_allowed_ips_ipv6(val: &str, tunnel_ipv6: bool) -> String {
+    let mut parts: Vec<String> = val
+        .split(',')
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if tunnel_ipv6 {
+        if !parts.iter().any(|p| p.contains(':')) {
+            parts.push("::/0".to_string());
+        }
+    } else {
+        parts.retain(|p| !p.contains(':'));
+    }
+    if parts.is_empty() {
+        "0.0.0.0/0".to_string()
+    } else {
+        parts.join(", ")
+    }
+}
+
+pub fn config_fingerprint(content: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(content.as_bytes());
+    let d = hasher.finalize();
+    d[..8].iter().map(|b| format!("{b:02x}")).collect()
+}
+
+pub fn resolve_discord_disallowed_ips_detailed(
+    include_ipv6: bool,
+    include_gateway: bool,
+) -> DisallowedIpResolution {
+    if !include_gateway {
+        return DisallowedIpResolution {
+            cidr_list: None,
+            resolved_count: 0,
+            failed_hosts: Vec::new(),
+        };
+    }
+    let mut cidrs = BTreeSet::new();
+    for fallback in [
+        "162.159.130.234/32",
+        "162.159.133.234/32",
+        "162.159.134.234/32",
+        "162.159.135.234/32",
+        "162.159.136.234/32",
+        "35.186.224.24/32",
+    ] {
+        cidrs.insert(fallback.to_string());
+    }
+    let mut resolved_count = 0usize;
+    let mut failed_hosts = Vec::new();
+    for host in [
+        "gateway.discord.gg",
+        "gateway-us-east1-b.discord.gg",
+        "discord.com",
+        "cdn.discordapp.com",
+    ] {
+        match (host, 443).to_socket_addrs() {
+            Ok(addrs) => {
+                let mut hit = false;
+                for addr in addrs {
+                    hit = true;
+                    match addr.ip() {
+                        IpAddr::V4(v4) => {
+                            cidrs.insert(format!("{v4}/32"));
+                        }
+                        IpAddr::V6(v6) if include_ipv6 => {
+                            cidrs.insert(format!("{v6}/128"));
+                        }
+                        IpAddr::V6(_) => {}
+                    }
+                }
+                if hit {
+                    resolved_count += 1;
+                } else {
+                    failed_hosts.push(host.to_string());
+                }
+            }
+            Err(_) => failed_hosts.push(host.to_string()),
+        }
+    }
+
+    let cidr_list = if cidrs.is_empty() {
+        None
+    } else {
+        Some(cidrs.into_iter().collect::<Vec<_>>().join(", "))
+    };
+    DisallowedIpResolution {
+        cidr_list,
+        resolved_count,
+        failed_hosts,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SAMPLE_CONF: &str = "\
+# Comentario
+[Interface]
+PrivateKey = PRIVKEY=
+Address = 10.2.0.2/32
+DNS = 10.2.0.1, 2a07:b944::2:1
+PostUp = calc.exe
+#@ws:AllowedApps = Discord.exe
+
+[Peer]
+PublicKey = PUBKEY=
+AllowedIPs = 0.0.0.0/0
+Endpoint = 195.86.56.193:51820
+AllowedApps = DiscordCanary.exe
+";
+
+    #[test]
+    fn puts_single_allowed_apps_inside_peer_and_strips_dns_and_hooks() {
+        let out = sanitize_wireguard_config(
+            SAMPLE_CONF,
+            r"C:\Users\u\AppData\Local\Programs\RustCord\rustcord.exe, rustcord.exe",
+            &SanitizeOptions {
+                tunnel_ipv6: true,
+                mtu: Some(1380),
+                keepalive: Some(10),
+                disallowed_ips: Some("162.159.133.234/32".to_string()),
+            },
+        )
+        .unwrap();
+
+        assert!(!out.contains("DNS ="));
+        assert!(!out.contains("PostUp"));
+        assert!(!config_contains_dangerous_hooks(&out));
+        assert!(!out.contains("Discord.exe"));
+        assert!(!out.contains("DiscordCanary.exe"));
+        assert_eq!(out.matches("AllowedApps").count(), 1);
+        assert_eq!(out.matches("DisallowedIPs").count(), 1);
+        assert!(out.contains("#@ws:DisallowedIPs = 162.159.133.234/32"));
+        assert!(out.contains("Address = 10.2.0.2/32, 2a07:b944::2:2/128"));
+        assert!(out.contains("AllowedIPs = 0.0.0.0/0, ::/0"));
+        assert!(out.contains("MTU = 1380"));
+        assert!(out.contains("PersistentKeepalive = 10"));
+
+        let peer_pos = out.find("[Peer]").unwrap();
+        let ws_pos = out.find("#@ws:AllowedApps = ").unwrap();
+        let dis_pos = out.find("#@ws:DisallowedIPs = ").unwrap();
+        assert!(ws_pos > peer_pos);
+        assert!(dis_pos > peer_pos);
+    }
+
+    #[test]
+    fn removes_ipv6_when_disabled() {
+        let ipv6_conf = "[Interface]\nPrivateKey = A=\nAddress = 10.2.0.2/32, 2a07:b944::2:2/128\n[Peer]\nPublicKey = B=\nAllowedIPs = 0.0.0.0/0, ::/0\nEndpoint = 170.23.224.141:51820\nDisallowedIPs = 1.2.3.4/32\n";
+        let out = sanitize_wireguard_config(
+            ipv6_conf,
+            "rustcord.exe",
+            &SanitizeOptions {
+                tunnel_ipv6: false,
+                mtu: Some(1380),
+                keepalive: Some(10),
+                disallowed_ips: None,
+            },
+        )
+        .unwrap();
+        assert!(out.contains("Address = 10.2.0.2/32\r\n"));
+        assert!(out.contains("AllowedIPs = 0.0.0.0/0\r\n"));
+        assert!(!out.contains("::/0"));
+        assert!(!out.contains("2a07:b944"));
+        assert!(!out.contains("DisallowedIPs"));
+    }
+
+    #[test]
+    fn formats_allowed_apps_without_duplicates_or_commas() {
+        let apps = vec![
+            r"C:\Apps\RustCord\rustcord.exe".to_string(),
+            "rustcord.exe".to_string(),
+            "RUSTCORD.EXE".to_string(),
+        ];
+        assert_eq!(
+            format_allowed_apps(&apps).unwrap(),
+            r"C:\Apps\RustCord\rustcord.exe, rustcord.exe"
+        );
+        assert!(format_allowed_apps(&["bad,path.exe".to_string()]).is_err());
+    }
+
+    #[test]
+    fn parses_ipv4_and_ipv6_endpoints() {
+        assert_eq!(
+            parse_endpoint("Endpoint = 195.86.56.193:51820"),
+            Some(ParsedEndpoint {
+                host: "195.86.56.193".to_string(),
+                port: 51820
+            })
+        );
+        assert_eq!(
+            parse_endpoint("Endpoint = [2001:db8::1]:51820"),
+            Some(ParsedEndpoint {
+                host: "2001:db8::1".to_string(),
+                port: 51820
+            })
+        );
+    }
+}
