@@ -1,0 +1,13 @@
+{
+    "schemaVersion":  1,
+    "version":  "0.1.0",
+    "platform":  "win-x64",
+    "exeUrl":  "https://github.com/RicardoMercy/GoLiveRustCord/releases/download/v0.1.0/GoLiveRustCord.exe",
+    "sha256":  "2efc3de88f04dbe7204ba7964b9bf945167d777805fdb34543140c2a9adb3c96",
+    "bytes":  2170880,
+    "setupUrl":  "https://github.com/RicardoMercy/GoLiveRustCord/releases/download/v0.1.0/GoLiveRustCord-Setup.exe",
+    "setupSha256":  "005c8be0aa72ef724af0bcdf2ebe710b301ec2f7704078d04e107e01086cde7f",
+    "setupBytes":  3035140,
+    "publishedAt":  "2026-12-27T03:49:16.0798829+00:00",
+    "notes":  "Initial release with per-user dark installer, portable executable, auto-heal startup tracking, default 0 kbps auto-activate, and in-app updates."
+}

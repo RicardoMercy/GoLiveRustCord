@@ -1,0 +1,1080 @@
+//! Pure-CPU `tiny-skia` vector rendering helpers matching the GoLive RustCord dark cosmic aesthetic.
+//! Zero OpenGL, zero DirectX, zero DXGI swapchain — 0% G-Sync/VRR flicker guaranteed.
+
+use std::f32::consts::TAU;
+use tiny_skia::{
+    Color, FillRule, GradientStop, LineCap, LineJoin, LinearGradient, Paint, PathBuilder, Pixmap,
+    Point, RadialGradient, Rect, SpreadMode, Stroke, Transform,
+};
+
+// Palette (1:1 match to reference concept)
+pub const BG_BASE: [u8; 4] = [8, 7, 17, 255];           // #080711
+pub const CARD_BG: [u8; 4] = [17, 15, 30, 232];         // #110F1E (slight translucency)
+pub const CARD_BORDER: [u8; 4] = [44, 38, 72, 255];     // #2C2648
+pub const DIVIDER: [u8; 4] = [30, 26, 52, 255];         // #1E1A34
+pub const PILL_BG: [u8; 4] = [13, 11, 26, 255];         // #0D0B1A
+pub const PILL_BORDER: [u8; 4] = [74, 62, 134, 255];    // #4A3E86
+pub const BTN_SUBTLE: [u8; 4] = [27, 24, 46, 255];      // #1B182E
+pub const BTN_SUBTLE_HOV: [u8; 4] = [38, 34, 64, 255];  // #262240
+
+pub const ACCENT_PURPLE: [u8; 4] = [139, 115, 255, 255]; // #8B73FF
+pub const ACCENT_LIGHT: [u8; 4] = [196, 178, 255, 255];  // #C4B2FF
+pub const EMERALD: [u8; 4] = [34, 211, 132, 255];        // #22D384
+pub const EMERALD_SOFT: [u8; 4] = [52, 211, 153, 255];   // #34D399
+pub const AMBER: [u8; 4] = [245, 180, 65, 255];          // #F5B441
+pub const ROSE: [u8; 4] = [239, 68, 68, 255];            // #EF4444
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OrbVisualState {
+    Idle,
+    Connecting,
+    Active,
+    Economy,
+    Error,
+}
+
+impl OrbVisualState {
+    pub fn ring_rgb(self) -> (u8, u8, u8) {
+        match self {
+            OrbVisualState::Idle => (154, 132, 255),      // cosmic violet
+            OrbVisualState::Connecting => (245, 180, 65), // amber
+            OrbVisualState::Active => (34, 211, 132),     // emerald
+            OrbVisualState::Economy => (108, 174, 255),   // calm sky-blue
+            OrbVisualState::Error => (239, 68, 68),       // rose
+        }
+    }
+
+    pub fn wave_rgb(self) -> (u8, u8, u8) {
+        match self {
+            OrbVisualState::Idle => (134, 96, 255),
+            OrbVisualState::Connecting => (245, 166, 35),
+            OrbVisualState::Active => (34, 197, 128),
+            OrbVisualState::Economy => (88, 148, 255),
+            OrbVisualState::Error => (220, 64, 88),
+        }
+    }
+
+    pub fn heading(self) -> &'static str {
+        match self {
+            OrbVisualState::Idle => "Desconectado",
+            OrbVisualState::Connecting => "Conectando…",
+            OrbVisualState::Active => "Protegido",
+            OrbVisualState::Economy => "Economia ativa",
+            OrbVisualState::Error => "Erro",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FlagKind {
+    Us,
+    Mx,
+    Globe,
+}
+
+pub fn classify_flag(name: &str, host: &str) -> FlagKind {
+    let lower = name.to_ascii_lowercase();
+    if lower.contains("eua")
+        || lower.contains("nova york")
+        || lower.contains("costa oeste")
+        || lower.contains("us-free")
+        || lower.contains("usa")
+        || lower.contains("new york")
+        || host.starts_with("194.180.")
+        || host.starts_with("149.22.")
+    {
+        FlagKind::Us
+    } else if lower.contains("méxico")
+        || lower.contains("mexico")
+        || lower.contains("mx-free")
+        || host.starts_with("84.20.")
+    {
+        FlagKind::Mx
+    } else {
+        FlagKind::Globe
+    }
+}
+
+/// Converts verbose route names into clean, friendly `(location_title, subtitle)`.
+pub fn friendly_route_label(name: &str) -> (String, String) {
+    let lower = name.to_ascii_lowercase();
+    if lower.contains("nova york") {
+        let server = name
+            .split('·')
+            .nth(1)
+            .map(|s| s.split('(').next().unwrap_or(s).trim())
+            .unwrap_or("US-FREE")
+            .to_string();
+        ("Nova York, EUA".to_string(), server)
+    } else if lower.contains("costa oeste") {
+        let server = name
+            .split('·')
+            .nth(1)
+            .map(|s| s.split('(').next().unwrap_or(s).trim())
+            .unwrap_or("US-FREE")
+            .to_string();
+        ("Costa Oeste, EUA".to_string(), server)
+    } else if lower.contains("méxico") || lower.contains("mexico") {
+        let server = name
+            .split('·')
+            .nth(1)
+            .map(|s| s.split('(').next().unwrap_or(s).trim())
+            .unwrap_or("MX-FREE")
+            .to_string();
+        ("México".to_string(), server)
+    } else {
+        let clean = name.split('(').next().unwrap_or(name).trim().to_string();
+        (clean, "Rota personalizada".to_string())
+    }
+}
+
+#[inline]
+pub fn rgba(c: [u8; 4]) -> Color {
+    Color::from_rgba8(c[0], c[1], c[2], c[3])
+}
+
+#[inline]
+pub fn rgba_a(r: u8, g: u8, b: u8, a: u8) -> Color {
+    Color::from_rgba8(r, g, b, a)
+}
+
+pub fn make_paint(c: Color) -> Paint<'static> {
+    let mut p = Paint::default();
+    p.set_color(c);
+    p.anti_alias = true;
+    p
+}
+
+pub fn fill_round_rect(
+    pm: &mut Pixmap,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    r: f32,
+    color: Color,
+) {
+    if w <= 0.0 || h <= 0.0 {
+        return;
+    }
+    let rr = r.min(w * 0.5).min(h * 0.5).max(0.0);
+    let Some(path) = rounded_rect_path(x, y, w, h, rr) else {
+        return;
+    };
+    let paint = make_paint(color);
+    pm.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
+}
+
+pub fn stroke_round_rect(
+    pm: &mut Pixmap,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    r: f32,
+    stroke_w: f32,
+    color: Color,
+) {
+    if w <= 0.0 || h <= 0.0 || stroke_w <= 0.0 {
+        return;
+    }
+    let half = stroke_w * 0.5;
+    let rr = (r - half).min((w - stroke_w) * 0.5).min((h - stroke_w) * 0.5).max(0.0);
+    let Some(path) = rounded_rect_path(x + half, y + half, w - stroke_w, h - stroke_w, rr) else {
+        return;
+    };
+    let paint = make_paint(color);
+    let stroke = Stroke {
+        width: stroke_w,
+        line_join: LineJoin::Round,
+        line_cap: LineCap::Round,
+        ..Stroke::default()
+    };
+    pm.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+}
+
+pub fn rounded_rect_path(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<tiny_skia::Path> {
+    let mut pb = PathBuilder::new();
+    let r = r.min(w * 0.5).min(h * 0.5).max(0.0);
+    if r <= 0.01 {
+        let rect = Rect::from_xywh(x, y, w, h)?;
+        pb.push_rect(rect);
+        return pb.finish();
+    }
+    let k = 0.552_284_8 * r;
+    let x1 = x + w;
+    let y1 = y + h;
+    pb.move_to(x + r, y);
+    pb.line_to(x1 - r, y);
+    pb.cubic_to(x1 - r + k, y, x1, y + r - k, x1, y + r);
+    pb.line_to(x1, y1 - r);
+    pb.cubic_to(x1, y1 - r + k, x1 - r + k, y1, x1 - r, y1);
+    pb.line_to(x + r, y1);
+    pb.cubic_to(x + r - k, y1, x, y1 - r + k, x, y1 - r);
+    pb.line_to(x, y + r);
+    pb.cubic_to(x, y + r - k, x + r - k, y, x + r, y);
+    pb.close();
+    pb.finish()
+}
+
+pub fn fill_circle(pm: &mut Pixmap, cx: f32, cy: f32, r: f32, color: Color) {
+    let mut pb = PathBuilder::new();
+    pb.push_circle(cx, cy, r);
+    if let Some(path) = pb.finish() {
+        let paint = make_paint(color);
+        pm.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
+    }
+}
+
+pub fn stroke_circle(pm: &mut Pixmap, cx: f32, cy: f32, r: f32, width: f32, color: Color) {
+    let mut pb = PathBuilder::new();
+    pb.push_circle(cx, cy, r);
+    if let Some(path) = pb.finish() {
+        let paint = make_paint(color);
+        let stroke = Stroke {
+            width,
+            ..Stroke::default()
+        };
+        pm.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+    }
+}
+
+pub fn draw_line(pm: &mut Pixmap, x0: f32, y0: f32, x1: f32, y1: f32, width: f32, color: Color) {
+    let mut pb = PathBuilder::new();
+    pb.move_to(x0, y0);
+    pb.line_to(x1, y1);
+    if let Some(path) = pb.finish() {
+        let paint = make_paint(color);
+        let stroke = Stroke {
+            width,
+            line_cap: LineCap::Round,
+            ..Stroke::default()
+        };
+        pm.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+    }
+}
+
+/// Draws the cosmic dark backdrop with a gentle radial ambient glow centered on `(cx, cy)`.
+pub fn draw_cosmic_background(pm: &mut Pixmap, w: f32, h: f32, cx: f32, cy: f32, state: OrbVisualState) {
+    pm.fill(rgba(BG_BASE));
+    let (wr, wg, wb) = state.wave_rgb();
+    let max_r = (w.max(h) * 0.72).max(1.0);
+    if let Some(shader) = RadialGradient::new(
+        Point::from_xy(cx, cy),
+        Point::from_xy(cx, cy),
+        max_r,
+        vec![
+            GradientStop::new(0.0, rgba_a(wr, wg, wb, 58)),
+            GradientStop::new(0.32, rgba_a(wr, wg, wb, 28)),
+            GradientStop::new(0.68, rgba_a(wr / 2, wg / 2, wb / 2, 10)),
+            GradientStop::new(1.0, rgba_a(0, 0, 0, 0)),
+        ],
+        SpreadMode::Pad,
+        Transform::identity(),
+    ) {
+        let mut paint = Paint::default();
+        paint.shader = shader;
+        if let Some(rect) = Rect::from_xywh(0.0, 0.0, w, h) {
+            pm.fill_rect(rect, &paint, Transform::identity(), None);
+        }
+    }
+}
+
+/// Draws 16 layered silky anti-aliased Bezier wave ribbons sweeping across the screen behind the orb.
+pub fn draw_wave_ribbons(pm: &mut Pixmap, w: f32, cy: f32, s: f32, state: OrbVisualState, phase: f32) {
+    let (wr, wg, wb) = state.wave_rgb();
+    // Upper crest + lower crest mirrored wave ribbons (1:1 cosmic silk feel)
+    let bands: [(f32, f32, f32, f32, f32, u8); 2] = [
+        (30.0, -28.0, 44.0, -14.0, 0.0, 145),
+        (-22.0, 32.0, -30.0, 18.0, 1.4, 120),
+    ];
+
+    for (b_idx, &(a1, a2, a3, a4, p_off, base_alpha)) in bands.iter().enumerate() {
+        let count = 9usize;
+        for i in 0..count {
+            let fi = i as f32;
+            let spread = (fi - 4.0) * 5.2 * s;
+            let wobble = (phase + p_off + fi * 0.22).sin() * 5.0 * s;
+            let y_left = cy + (if b_idx == 0 { 16.0 } else { -8.0 }) * s + spread * 0.9;
+            let y_right = cy + (if b_idx == 0 { -18.0 } else { 14.0 }) * s + spread * 0.85;
+
+            let mut pb = PathBuilder::new();
+            pb.move_to(-12.0 * s, y_left);
+            let segs = 36;
+            for step in 1..=segs {
+                let t = step as f32 / segs as f32;
+                let x = -12.0 * s + (w + 24.0 * s) * t;
+                // Smooth envelope strongest on outer wings, gracefully weaving past the orb
+                let wave = (t * TAU * 1.15 + p_off + fi * 0.09).sin() * a1 * s
+                    + (t * TAU * 2.1 - fi * 0.14 + phase * 0.5).cos() * (a2 * 0.42) * s
+                    + (t * TAU * 0.5 + b_idx as f32).sin() * (a3 * 0.28) * s
+                    + wobble * (t * std::f32::consts::PI).sin();
+                let center_dip = (1.0 - ((t - 0.5) * 2.4).abs().min(1.0)).powi(2) * a4 * 0.25 * s;
+                let base_y = y_left + (y_right - y_left) * t;
+                pb.line_to(x, base_y + wave * 0.52 + center_dip);
+            }
+            if let Some(path) = pb.finish() {
+                let edge_fade = 1.0 - ((fi - 4.0).abs() / 5.0);
+                let alpha = (base_alpha as f32 * (0.28 + 0.72 * edge_fade)).clamp(12.0, 200.0) as u8;
+                let mut paint = Paint::default();
+                paint.anti_alias = true;
+                if let Some(shader) = LinearGradient::new(
+                    Point::from_xy(0.0, cy),
+                    Point::from_xy(w, cy),
+                    vec![
+                        GradientStop::new(0.0, rgba_a(wr, wg, wb, (alpha as f32 * 0.25) as u8)),
+                        GradientStop::new(0.22, rgba_a(wr.saturating_add(38), wg.saturating_add(32), wb, alpha)),
+                        GradientStop::new(0.5, rgba_a(225, 214, 255, (alpha as f32 * 0.45) as u8)),
+                        GradientStop::new(0.78, rgba_a(wr.saturating_add(35), wg.saturating_add(28), wb, alpha)),
+                        GradientStop::new(1.0, rgba_a(wr, wg, wb, (alpha as f32 * 0.22) as u8)),
+                    ],
+                    SpreadMode::Pad,
+                    Transform::identity(),
+                ) {
+                    paint.shader = shader;
+                } else {
+                    paint.set_color(rgba_a(wr, wg, wb, alpha));
+                }
+                let stroke = Stroke {
+                    width: (0.95 + edge_fade * 0.75) * s,
+                    ..Stroke::default()
+                };
+                pm.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+            }
+        }
+    }
+}
+
+/// Draws the hero circular power orb with 60 radial ticks, soft outer halo, dark glossy core,
+/// bright neon ring, and crisp vector power symbol.
+pub fn draw_hero_orb(
+    pm: &mut Pixmap,
+    cx: f32,
+    cy: f32,
+    r: f32,
+    s: f32,
+    state: OrbVisualState,
+    hovered: bool,
+    pressed: bool,
+    pulse: f32,
+) {
+    let (rr, rg, rb) = state.ring_rgb();
+    let boost: f32 = if pressed {
+        -0.08
+    } else if hovered {
+        0.18
+    } else {
+        0.0
+    };
+    let radius = if pressed { r * 0.965 } else { r };
+
+    // 1. 60 crisp radial ticks encircling the orb
+    let tick_count = 60;
+    let inner_t = radius + 14.0 * s;
+    let outer_t = radius + 21.0 * s;
+    for i in 0..tick_count {
+        let ang = (i as f32 / tick_count as f32) * TAU - std::f32::consts::FRAC_PI_2;
+        let (sin_a, cos_a) = ang.sin_cos();
+        let active_tick = match state {
+            OrbVisualState::Active => true,
+            OrbVisualState::Connecting => {
+                let head = (pulse * tick_count as f32) % tick_count as f32;
+                let dist = ((i as f32 - head + tick_count as f32) % tick_count as f32).min(
+                    (head - i as f32 + tick_count as f32) % tick_count as f32,
+                );
+                dist < 8.0
+            }
+            _ => false,
+        };
+        let alpha = if active_tick {
+            165u8
+        } else if i % 5 == 0 {
+            115u8
+        } else {
+            68u8
+        };
+        let col = if active_tick {
+            rgba_a(rr.saturating_add(30), rg.saturating_add(30), rb, alpha)
+        } else {
+            rgba_a(180, 170, 224, alpha)
+        };
+        draw_line(
+            pm,
+            cx + cos_a * inner_t,
+            cy + sin_a * inner_t,
+            cx + cos_a * outer_t,
+            cy + sin_a * outer_t,
+            1.15 * s,
+            col,
+        );
+    }
+
+    // 2. Soft outer halo glow
+    let halo_r = radius + (24.0 + if hovered { 8.0 } else { 0.0 }) * s;
+    let halo_a = ((if hovered { 108.0 } else { 76.0 }) + pulse * 18.0).clamp(0.0, 145.0) as u8;
+    if let Some(shader) = RadialGradient::new(
+        Point::from_xy(cx, cy),
+        Point::from_xy(cx, cy),
+        halo_r,
+        vec![
+            GradientStop::new(0.0, rgba_a(rr, rg, rb, halo_a)),
+            GradientStop::new(0.72, rgba_a(rr, rg, rb, (halo_a as f32 * 0.45) as u8)),
+            GradientStop::new(0.86, rgba_a(rr, rg, rb, (halo_a as f32 * 0.16) as u8)),
+            GradientStop::new(1.0, rgba_a(0, 0, 0, 0)),
+        ],
+        SpreadMode::Pad,
+        Transform::identity(),
+    ) {
+        let mut pb = PathBuilder::new();
+        pb.push_circle(cx, cy, halo_r);
+        if let Some(p) = pb.finish() {
+            let mut paint = Paint::default();
+            paint.shader = shader;
+            paint.anti_alias = true;
+            pm.fill_path(&p, &paint, FillRule::Winding, Transform::identity(), None);
+        }
+    }
+
+    // 3. Outer dark metallic bevel rim
+    fill_circle(pm, cx, cy, radius + 7.5 * s, rgba_a(10, 8, 22, 240));
+    stroke_circle(
+        pm,
+        cx,
+        cy,
+        radius + 6.5 * s,
+        1.2 * s,
+        rgba_a(rr, rg, rb, if hovered { 110 } else { 62 }),
+    );
+
+    // 4. Glossy dark concentric orb interior
+    let mut pb = PathBuilder::new();
+    pb.push_circle(cx, cy, radius);
+    if let Some(path) = pb.finish() {
+        let mut paint = Paint::default();
+        paint.anti_alias = true;
+        if let Some(shader) = RadialGradient::new(
+            Point::from_xy(cx, cy - radius * 0.38),
+            Point::from_xy(cx, cy),
+            radius * 1.15,
+            vec![
+                GradientStop::new(0.0, rgba_a(
+                    (58.0 + boost * 40.0).clamp(0.0, 255.0) as u8,
+                    (52.0 + boost * 40.0).clamp(0.0, 255.0) as u8,
+                    (86.0 + boost * 45.0).clamp(0.0, 255.0) as u8,
+                    255,
+                )),
+                GradientStop::new(0.36, rgba_a(21, 18, 38, 255)),
+                GradientStop::new(0.84, rgba_a(11, 9, 22, 255)),
+                GradientStop::new(1.0, rgba_a(rr / 2, rg / 2, rb / 2, 255)),
+            ],
+            SpreadMode::Pad,
+            Transform::identity(),
+        ) {
+            paint.shader = shader;
+        } else {
+            paint.set_color(rgba_a(16, 13, 30, 255));
+        }
+        pm.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
+    }
+
+    // 5. Crisp top specular arc reflection inside orb
+    let mut spec = PathBuilder::new();
+    let sr = radius - 3.5 * s;
+    for i in 0..=28 {
+        let t = i as f32 / 28.0;
+        let ang = -std::f32::consts::PI * 0.80 + t * std::f32::consts::PI * 0.60;
+        let x = cx + ang.cos() * sr;
+        let y = cy + ang.sin() * sr;
+        if i == 0 {
+            spec.move_to(x, y);
+        } else {
+            spec.line_to(x, y);
+        }
+    }
+    if let Some(p) = spec.finish() {
+        let stroke = Stroke {
+            width: 3.2 * s,
+            line_cap: LineCap::Round,
+            ..Stroke::default()
+        };
+        pm.stroke_path(
+            &p,
+            &make_paint(rgba_a(240, 232, 255, if hovered { 105 } else { 72 })),
+            &stroke,
+            Transform::identity(),
+            None,
+        );
+    }
+
+    // 6. Glowing neon inner ring
+    stroke_circle(
+        pm,
+        cx,
+        cy,
+        radius - 1.2 * s,
+        5.5 * s,
+        rgba_a(rr, rg, rb, if hovered { 75 } else { 42 }),
+    );
+    stroke_circle(
+        pm,
+        cx,
+        cy,
+        radius - 1.2 * s,
+        2.1 * s,
+        rgba_a(
+            rr.saturating_add(if hovered { 38 } else { 22 }),
+            rg.saturating_add(if hovered { 38 } else { 22 }),
+            rb.saturating_add(16),
+            255,
+        ),
+    );
+
+    // 7. Crisp glowing Power Symbol (⏻)
+    let sym_r = 25.5 * s;
+    let sym_glow = rgba_a(rr, rg, rb, if hovered { 120 } else { 85 });
+    let sym_core = rgba_a(242, 236, 255, 255);
+
+    let mut arc = PathBuilder::new();
+    let start_ang = -std::f32::consts::FRAC_PI_2 + 0.54;
+    let sweep = TAU - 1.08;
+    let steps = 40;
+    for i in 0..=steps {
+        let ang = start_ang + (i as f32 / steps as f32) * sweep;
+        let x = cx + ang.cos() * sym_r;
+        let y = cy + 2.0 * s + ang.sin() * sym_r;
+        if i == 0 {
+            arc.move_to(x, y);
+        } else {
+            arc.line_to(x, y);
+        }
+    }
+    if let Some(p) = arc.finish() {
+        let glow_s = Stroke {
+            width: 8.5 * s,
+            line_cap: LineCap::Round,
+            ..Stroke::default()
+        };
+        pm.stroke_path(&p, &make_paint(sym_glow), &glow_s, Transform::identity(), None);
+        let core_s = Stroke {
+            width: 4.1 * s,
+            line_cap: LineCap::Round,
+            ..Stroke::default()
+        };
+        pm.stroke_path(&p, &make_paint(sym_core), &core_s, Transform::identity(), None);
+    }
+
+    // Power top stem
+    draw_line(pm, cx, cy - 27.5 * s, cx, cy - 4.0 * s, 8.5 * s, sym_glow);
+    draw_line(pm, cx, cy - 27.5 * s, cx, cy - 4.0 * s, 4.1 * s, sym_core);
+}
+
+/// Draws the sleek rounded purple-gradient Play logo mark in the header bar.
+pub fn draw_brand_logo(pm: &mut Pixmap, x: f32, y: f32, size: f32) {
+    let mut pb = PathBuilder::new();
+    let ax = x + size * 0.14;
+    let ay = y + size * 0.10;
+    let bx = x + size * 0.14;
+    let by = y + size * 0.90;
+    let vx = x + size * 0.92;
+    let vy = y + size * 0.50;
+    // Slightly rounded triangle using quadratic control points
+    pb.move_to(ax, ay + size * 0.12);
+    pb.quad_to(ax, ay, ax + size * 0.11, ay + size * 0.055);
+    pb.line_to(vx - size * 0.09, vy - size * 0.045);
+    pb.quad_to(vx, vy, vx - size * 0.09, vy + size * 0.045);
+    pb.line_to(bx + size * 0.11, by - size * 0.055);
+    pb.quad_to(bx, by, bx, by - size * 0.12);
+    pb.close();
+
+    if let Some(path) = pb.finish() {
+        let mut paint = Paint::default();
+        paint.anti_alias = true;
+        if let Some(shader) = LinearGradient::new(
+            Point::from_xy(x, y),
+            Point::from_xy(x + size, y + size),
+            vec![
+                GradientStop::new(0.0, rgba_a(204, 174, 255, 255)),
+                GradientStop::new(0.55, rgba_a(134, 102, 255, 255)),
+                GradientStop::new(1.0, rgba_a(86, 67, 228, 255)),
+            ],
+            SpreadMode::Pad,
+            Transform::identity(),
+        ) {
+            paint.shader = shader;
+        } else {
+            paint.set_color(rgba(ACCENT_PURPLE));
+        }
+        pm.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
+    }
+}
+
+/// Draws a crisp circular vector flag (`US`, `MX`, or cosmic `Globe`).
+pub fn draw_flag_circle(pm: &mut Pixmap, cx: f32, cy: f32, r: f32, kind: FlagKind) {
+    let d = (r * 2.0).ceil() as u32 + 2;
+    let Some(mut tmp) = Pixmap::new(d.max(4), d.max(4)) else {
+        return;
+    };
+    let mid = d as f32 * 0.5;
+    let rad = r;
+
+    match kind {
+        FlagKind::Us => {
+            tmp.fill(rgba_a(245, 245, 248, 255));
+            let stripe_h = (rad * 2.0) / 13.0;
+            for i in 0..13 {
+                if i % 2 == 0 {
+                    let y0 = mid - rad + i as f32 * stripe_h;
+                    if let Some(rect) = Rect::from_xywh(mid - rad, y0, rad * 2.0, stripe_h + 0.5) {
+                        tmp.fill_rect(rect, &make_paint(rgba_a(194, 48, 66, 255)), Transform::identity(), None);
+                    }
+                }
+            }
+            let canton_h = stripe_h * 7.0;
+            let canton_w = rad * 1.05;
+            if let Some(rect) = Rect::from_xywh(mid - rad, mid - rad, canton_w, canton_h) {
+                tmp.fill_rect(rect, &make_paint(rgba_a(38, 62, 138, 255)), Transform::identity(), None);
+            }
+            // Tiny crisp stars grid
+            for row in 0..4 {
+                for col in 0..4 {
+                    let sx = mid - rad + (col as f32 + 0.55) * (canton_w / 4.2);
+                    let sy = mid - rad + (row as f32 + 0.6) * (canton_h / 4.3);
+                    fill_circle(&mut tmp, sx, sy, (rad * 0.068).max(0.75), rgba_a(250, 250, 255, 255));
+                }
+            }
+        }
+        FlagKind::Mx => {
+            let third = (rad * 2.0) / 3.0;
+            if let Some(rect) = Rect::from_xywh(mid - rad, mid - rad, third + 0.5, rad * 2.0) {
+                tmp.fill_rect(rect, &make_paint(rgba_a(0, 128, 72, 255)), Transform::identity(), None);
+            }
+            if let Some(rect) = Rect::from_xywh(mid - rad + third, mid - rad, third + 0.5, rad * 2.0) {
+                tmp.fill_rect(rect, &make_paint(rgba_a(245, 245, 248, 255)), Transform::identity(), None);
+            }
+            if let Some(rect) = Rect::from_xywh(mid - rad + third * 2.0, mid - rad, third + 0.5, rad * 2.0) {
+                tmp.fill_rect(rect, &make_paint(rgba_a(206, 42, 54, 255)), Transform::identity(), None);
+            }
+            fill_circle(&mut tmp, mid, mid, rad * 0.20, rgba_a(148, 108, 52, 255));
+        }
+        FlagKind::Globe => {
+            fill_circle(&mut tmp, mid, mid, rad, rgba_a(38, 32, 68, 255));
+            stroke_circle(&mut tmp, mid, mid, rad * 0.68, (rad * 0.09).max(1.0), rgba_a(168, 148, 255, 255));
+            draw_line(&mut tmp, mid - rad * 0.68, mid, mid + rad * 0.68, mid, (rad * 0.08).max(1.0), rgba_a(168, 148, 255, 255));
+            let mut meridian = PathBuilder::new();
+            meridian.push_circle(mid, mid, rad * 0.68);
+            if let Some(p) = meridian.finish() {
+                let s_t = Transform::from_translate(-mid, -mid)
+                    .post_scale(0.45, 1.0)
+                    .post_translate(mid, mid);
+                let stroke = Stroke { width: (rad * 0.08).max(1.0), ..Stroke::default() };
+                tmp.stroke_path(&p, &make_paint(rgba_a(168, 148, 255, 255)), &stroke, s_t, None);
+            }
+        }
+    }
+
+    // Clip into circular alpha mask on destination pixmap
+    let dst_w = pm.width() as i32;
+    let dst_h = pm.height() as i32;
+    let src_data = tmp.data();
+    let dst_data = pm.data_mut();
+    let ox = (cx - mid).round() as i32;
+    let oy = (cy - mid).round() as i32;
+
+    for sy in 0..d as i32 {
+        let dy = oy + sy;
+        if dy < 0 || dy >= dst_h {
+            continue;
+        }
+        for sx in 0..d as i32 {
+            let dx = ox + sx;
+            if dx < 0 || dx >= dst_w {
+                continue;
+            }
+            let dist = ((sx as f32 + 0.5 - mid).powi(2) + (sy as f32 + 0.5 - mid).powi(2)).sqrt();
+            let mask_a = (rad + 0.6 - dist).clamp(0.0, 1.0);
+            if mask_a <= 0.001 {
+                continue;
+            }
+            let si = ((sy as usize) * d as usize + sx as usize) * 4;
+            let di = ((dy as usize) * dst_w as usize + dx as usize) * 4;
+            let sr = src_data[si] as f32 * mask_a;
+            let sg = src_data[si + 1] as f32 * mask_a;
+            let sb = src_data[si + 2] as f32 * mask_a;
+            let sa = (src_data[si + 3] as f32 / 255.0) * mask_a;
+            let inv = 1.0 - sa;
+            dst_data[di] = (sr + dst_data[di] as f32 * inv).clamp(0.0, 255.0) as u8;
+            dst_data[di + 1] = (sg + dst_data[di + 1] as f32 * inv).clamp(0.0, 255.0) as u8;
+            dst_data[di + 2] = (sb + dst_data[di + 2] as f32 * inv).clamp(0.0, 255.0) as u8;
+            dst_data[di + 3] = 255;
+        }
+    }
+
+    // Subtle crisp border ring
+    stroke_circle(pm, cx, cy, r, 0.9, rgba_a(255, 255, 255, 36));
+}
+
+pub fn draw_leaf_icon(pm: &mut Pixmap, cx: f32, cy: f32, size: f32, color: Color) {
+    let mut pb = PathBuilder::new();
+    let r = size * 0.44;
+    pb.move_to(cx - r * 0.72, cy + r * 0.78);
+    pb.cubic_to(
+        cx - r * 0.85,
+        cy - r * 0.35,
+        cx - r * 0.15,
+        cy - r * 0.95,
+        cx + r * 0.82,
+        cy - r * 0.80,
+    );
+    pb.cubic_to(
+        cx + r * 0.88,
+        cy + r * 0.25,
+        cx + r * 0.25,
+        cy + r * 0.88,
+        cx - r * 0.72,
+        cy + r * 0.78,
+    );
+    if let Some(p) = pb.finish() {
+        let stroke = Stroke {
+            width: (size * 0.095).max(1.2),
+            line_join: LineJoin::Round,
+            line_cap: LineCap::Round,
+            ..Stroke::default()
+        };
+        pm.stroke_path(&p, &make_paint(color), &stroke, Transform::identity(), None);
+    }
+    draw_line(
+        pm,
+        cx - r * 0.78,
+        cy + r * 0.82,
+        cx + r * 0.45,
+        cy - r * 0.40,
+        (size * 0.085).max(1.1),
+        color,
+    );
+}
+
+pub fn draw_pulse_icon(pm: &mut Pixmap, cx: f32, cy: f32, size: f32, color: Color) {
+    let h = size * 0.44;
+    let w = size * 0.48;
+    let mut pb = PathBuilder::new();
+    pb.move_to(cx - w, cy + h * 0.05);
+    pb.line_to(cx - w * 0.48, cy + h * 0.05);
+    pb.line_to(cx - w * 0.22, cy - h * 0.82);
+    pb.line_to(cx + w * 0.14, cy + h * 0.85);
+    pb.line_to(cx + w * 0.42, cy - h * 0.18);
+    pb.line_to(cx + w * 0.56, cy + h * 0.05);
+    pb.line_to(cx + w, cy + h * 0.05);
+    if let Some(p) = pb.finish() {
+        let stroke = Stroke {
+            width: (size * 0.095).max(1.3),
+            line_cap: LineCap::Round,
+            line_join: LineJoin::Round,
+            ..Stroke::default()
+        };
+        pm.stroke_path(&p, &make_paint(color), &stroke, Transform::identity(), None);
+    }
+}
+
+pub fn draw_gear_icon(pm: &mut Pixmap, cx: f32, cy: f32, size: f32, color: Color) {
+    let r_outer = size * 0.42;
+    let r_inner = size * 0.28;
+    let teeth = 8;
+    let sw = (size * 0.11).max(1.3);
+    for i in 0..teeth {
+        let ang = (i as f32 / teeth as f32) * TAU;
+        let (sa, ca) = ang.sin_cos();
+        draw_line(
+            pm,
+            cx + ca * r_inner * 0.9,
+            cy + sa * r_inner * 0.9,
+            cx + ca * r_outer,
+            cy + sa * r_outer,
+            sw * 1.15,
+            color,
+        );
+    }
+    stroke_circle(pm, cx, cy, r_inner, sw * 1.0, color);
+    fill_circle(pm, cx, cy, size * 0.15, rgba(BG_BASE));
+    stroke_circle(pm, cx, cy, size * 0.12, sw * 0.72, color);
+}
+
+pub fn draw_sparkle_icon(pm: &mut Pixmap, cx: f32, cy: f32, size: f32, color: Color) {
+    let star = |pm: &mut Pixmap, scx: f32, scy: f32, sr: f32| {
+        let mut pb = PathBuilder::new();
+        let inner = sr * 0.26;
+        pb.move_to(scx, scy - sr);
+        pb.quad_to(scx + inner, scy - inner, scx + sr, scy);
+        pb.quad_to(scx + inner, scy + inner, scx, scy + sr);
+        pb.quad_to(scx - inner, scy + inner, scx - sr, scy);
+        pb.quad_to(scx - inner, scy - inner, scx, scy - sr);
+        pb.close();
+        if let Some(p) = pb.finish() {
+            pm.fill_path(&p, &make_paint(color), FillRule::Winding, Transform::identity(), None);
+        }
+    };
+    star(pm, cx - size * 0.10, cy + size * 0.08, size * 0.34);
+    star(pm, cx + size * 0.26, cy - size * 0.24, size * 0.20);
+}
+
+pub fn draw_chevron_right(pm: &mut Pixmap, cx: f32, cy: f32, size: f32, color: Color) {
+    let d = size * 0.34;
+    let mut pb = PathBuilder::new();
+    pb.move_to(cx - d * 0.5, cy - d);
+    pb.line_to(cx + d * 0.6, cy);
+    pb.line_to(cx - d * 0.5, cy + d);
+    if let Some(p) = pb.finish() {
+        let stroke = Stroke {
+            width: (size * 0.13).max(1.3),
+            line_cap: LineCap::Round,
+            line_join: LineJoin::Round,
+            ..Stroke::default()
+        };
+        pm.stroke_path(&p, &make_paint(color), &stroke, Transform::identity(), None);
+    }
+}
+
+pub fn draw_back_arrow(pm: &mut Pixmap, cx: f32, cy: f32, size: f32, color: Color) {
+    let d = size * 0.34;
+    let mut pb = PathBuilder::new();
+    pb.move_to(cx + d * 0.5, cy - d);
+    pb.line_to(cx - d * 0.55, cy);
+    pb.line_to(cx + d * 0.5, cy + d);
+    if let Some(p) = pb.finish() {
+        let stroke = Stroke {
+            width: (size * 0.13).max(1.4),
+            line_cap: LineCap::Round,
+            line_join: LineJoin::Round,
+            ..Stroke::default()
+        };
+        pm.stroke_path(&p, &make_paint(color), &stroke, Transform::identity(), None);
+    }
+}
+
+/// 4-bar mobile signal indicator colored by ping latency.
+pub fn draw_signal_bars(pm: &mut Pixmap, x: f32, y_bottom: f32, s: f32, ping_ms: Option<u32>) {
+    let (active_bars, col) = match ping_ms {
+        Some(ms) if ms <= 60 => (4, rgba(EMERALD)),
+        Some(ms) if ms <= 125 => (3, rgba(EMERALD_SOFT)),
+        Some(ms) if ms <= 185 => (2, rgba(AMBER)),
+        Some(_) => (1, rgba(ROSE)),
+        None => (0, rgba_a(98, 92, 128, 255)),
+    };
+    let bar_w = 2.6 * s;
+    let gap = 2.2 * s;
+    let heights = [4.5, 7.2, 10.0, 12.8];
+    for (i, bh) in heights.iter().enumerate() {
+        let bx = x + i as f32 * (bar_w + gap);
+        let h = bh * s;
+        let c = if i < active_bars {
+            col
+        } else {
+            rgba_a(66, 60, 92, 255)
+        };
+        fill_round_rect(pm, bx, y_bottom - h, bar_w, h, 1.0 * s, c);
+    }
+}
+
+pub fn draw_toggle_switch(pm: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, on: bool, hovered: bool) {
+    let r = h * 0.5;
+    if on {
+        let mut paint = Paint::default();
+        paint.anti_alias = true;
+        if let Some(shader) = LinearGradient::new(
+            Point::from_xy(x, y),
+            Point::from_xy(x + w, y + h),
+            vec![
+                GradientStop::new(0.0, rgba_a(if hovered { 164 } else { 148 }, if hovered { 138 } else { 122 }, 255, 255)),
+                GradientStop::new(1.0, rgba_a(112, 86, 240, 255)),
+            ],
+            SpreadMode::Pad,
+            Transform::identity(),
+        ) {
+            paint.shader = shader;
+        } else {
+            paint.set_color(rgba(ACCENT_PURPLE));
+        }
+        if let Some(p) = rounded_rect_path(x, y, w, h, r) {
+            pm.fill_path(&p, &paint, FillRule::Winding, Transform::identity(), None);
+        }
+    } else {
+        fill_round_rect(
+            pm,
+            x,
+            y,
+            w,
+            h,
+            r,
+            rgba_a(if hovered { 50 } else { 38 }, if hovered { 45 } else { 34 }, if hovered { 82 } else { 64 }, 255),
+        );
+        stroke_round_rect(pm, x, y, w, h, r, 1.0, rgba_a(86, 78, 122, 160));
+    }
+    let knob_r = r - 3.0;
+    let knob_cx = if on { x + w - r } else { x + r };
+    let knob_cy = y + r;
+    fill_circle(pm, knob_cx, knob_cy, knob_r, rgba_a(250, 250, 255, 255));
+}
+
+/// DownLow-style smooth capsule progress bar.
+pub fn draw_capsule_progress(
+    pm: &mut Pixmap,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    ratio: f32,
+    color_start: Color,
+    color_end: Color,
+) {
+    let r = h * 0.5;
+    fill_round_rect(pm, x, y, w, h, r, rgba_a(34, 30, 58, 255));
+    let clamped = ratio.clamp(0.0, 1.0);
+    let fw = (w * clamped).max(if clamped > 0.0 { h } else { 0.0 });
+    if fw <= 0.0 {
+        return;
+    }
+    if let Some(p) = rounded_rect_path(x, y, fw.min(w), h, r) {
+        let mut paint = Paint::default();
+        paint.anti_alias = true;
+        if let Some(shader) = LinearGradient::new(
+            Point::from_xy(x, y),
+            Point::from_xy(x + w, y),
+            vec![
+                GradientStop::new(0.0, color_start),
+                GradientStop::new(1.0, color_end),
+            ],
+            SpreadMode::Pad,
+            Transform::identity(),
+        ) {
+            paint.shader = shader;
+        } else {
+            paint.set_color(color_end);
+        }
+        pm.fill_path(&p, &paint, FillRule::Winding, Transform::identity(), None);
+    }
+}
+
+pub const CHECK_ANIM_SECS: f32 = 0.55;
+
+fn ease_out_cubic(t: f32) -> f32 {
+    let u = 1.0 - t.clamp(0.0, 1.0);
+    1.0 - u * u * u
+}
+
+fn ease_out_back(t: f32) -> f32 {
+    let x = t.clamp(0.0, 1.0) - 1.0;
+    1.0 + 2.701_58 * x * x * x + 1.701_58 * x * x
+}
+
+/// Port of DownLow's crisp animated green checkmark (`check_pixels`):
+/// ease-out-back scale + two-leg cubic stroke + subtle expanding emerald ring!
+pub fn draw_animated_checkmark(
+    pm: &mut Pixmap,
+    cx: f32,
+    cy: f32,
+    size: f32,
+    elapsed_secs: Option<f32>,
+    color: Color,
+) {
+    let anim = elapsed_secs.filter(|&t| t < CHECK_ANIM_SECS);
+    let (scale, leg1, leg2, ring_r, ring_a) = match anim {
+        Some(t) => {
+            let s = 0.80 + 0.20 * ease_out_back(t / 0.42);
+            let l1 = ease_out_cubic(t / 0.19);
+            let l2 = ease_out_cubic((t - 0.15) / 0.27);
+            let ru = ((t - 0.08) / (CHECK_ANIM_SECS - 0.08)).clamp(0.0, 1.0);
+            let rr = size * (0.28 + 0.34 * ease_out_cubic(ru));
+            let ra = if t > 0.08 {
+                0.38 * (1.0 - ru).powi(2)
+            } else {
+                0.0
+            };
+            (s, l1, l2, rr, ra)
+        }
+        None => (1.0, 1.0, 1.0, 0.0, 0.0),
+    };
+
+    if ring_a > 0.005 {
+        let mut rc = color;
+        rc.set_alpha(ring_a);
+        stroke_circle(pm, cx, cy, ring_r, (size * 0.065).max(1.2), rc);
+    }
+
+    let unit = size * 0.5 * scale;
+    let p0 = (cx - 0.62 * unit, cy + 0.02 * unit);
+    let p1 = (cx - 0.16 * unit, cy + 0.48 * unit);
+    let p2 = (cx + 0.66 * unit, cy - 0.44 * unit);
+    let stroke_w = (size * 0.125 * scale).max(1.6);
+
+    let mut pb = PathBuilder::new();
+    if leg1 > 0.001 {
+        let e1 = (p0.0 + (p1.0 - p0.0) * leg1, p0.1 + (p1.1 - p0.1) * leg1);
+        pb.move_to(p0.0, p0.1);
+        pb.line_to(e1.0, e1.1);
+        if leg2 > 0.001 {
+            let e2 = (p1.0 + (p2.0 - p1.0) * leg2, p1.1 + (p2.1 - p1.1) * leg2);
+            pb.line_to(e2.0, e2.1);
+        }
+    }
+    if let Some(p) = pb.finish() {
+        let stroke = Stroke {
+            width: stroke_w,
+            line_cap: LineCap::Round,
+            line_join: LineJoin::Round,
+            ..Stroke::default()
+        };
+        pm.stroke_path(&p, &make_paint(color), &stroke, Transform::identity(), None);
+    }
+}
+
+/// Converts tiny-skia premultiplied RGBA into Windows 32-bit BGRA top-down DIB bytes.
+pub fn blit_rgba_to_bgra(src_rgba: &[u8], dst_bgra: &mut [u8]) {
+    let len = src_rgba.len().min(dst_bgra.len()) & !3;
+    let mut i = 0;
+    while i < len {
+        dst_bgra[i] = src_rgba[i + 2];
+        dst_bgra[i + 1] = src_rgba[i + 1];
+        dst_bgra[i + 2] = src_rgba[i];
+        dst_bgra[i + 3] = 255;
+        i += 4;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn route_label_and_flag_mapping_work() {
+        let (title, sub) = friendly_route_label("EUA Nova York · US-FREE#138 (Chave A)");
+        assert_eq!(title, "Nova York, EUA");
+        assert_eq!(sub, "US-FREE#138");
+        assert_eq!(classify_flag("EUA Nova York · US-FREE#138", "194.180.34.9"), FlagKind::Us);
+        assert_eq!(classify_flag("México · MX-FREE#16", "84.20.27.53"), FlagKind::Mx);
+        assert_eq!(classify_flag("Meu Servidor Custom", "1.2.3.4"), FlagKind::Globe);
+    }
+
+    #[test]
+    fn checkmark_animation_settles_cleanly() {
+        let mut a = Pixmap::new(50, 50).unwrap();
+        let mut b = Pixmap::new(50, 50).unwrap();
+        let mut done = Pixmap::new(50, 50).unwrap();
+        let mut rest = Pixmap::new(50, 50).unwrap();
+        draw_animated_checkmark(&mut a, 25.0, 25.0, 36.0, Some(0.10), rgba(EMERALD));
+        draw_animated_checkmark(&mut b, 25.0, 25.0, 36.0, Some(0.30), rgba(EMERALD));
+        draw_animated_checkmark(&mut done, 25.0, 25.0, 36.0, Some(CHECK_ANIM_SECS), rgba(EMERALD));
+        draw_animated_checkmark(&mut rest, 25.0, 25.0, 36.0, None, rgba(EMERALD));
+        assert_ne!(a.data(), b.data());
+        assert_ne!(b.data(), rest.data());
+        assert_eq!(done.data(), rest.data());
+    }
+
+    #[test]
+    fn capsule_progress_handles_bounds() {
+        let mut pm = Pixmap::new(120, 12).unwrap();
+        draw_capsule_progress(&mut pm, 0.0, 2.0, 120.0, 8.0, 0.0, rgba(ACCENT_PURPLE), rgba(EMERALD));
+        draw_capsule_progress(&mut pm, 0.0, 2.0, 120.0, 8.0, 0.65, rgba(ACCENT_PURPLE), rgba(EMERALD));
+        draw_capsule_progress(&mut pm, 0.0, 2.0, 120.0, 8.0, 1.5, rgba(ACCENT_PURPLE), rgba(EMERALD));
+        // Center pixel should be opaque
+        assert_eq!(pm.data()[(6 * 120 + 60) * 4 + 3], 255);
+    }
+}

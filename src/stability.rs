@@ -1,0 +1,362 @@
+//! Pure deterministic stability watchdog & Economy Mode decision engine.
+//! Directly prevents the 5000ms ping / voice disconnect instability observed in Brazil
+//! and fixes RustCord 0.4.60 `WaitingForPeer` premature Economy release.
+
+use crate::config::EconomyMode;
+use crate::rustcord_log::{RustCordTelemetry, WatchPhase};
+use std::time::{Duration, Instant};
+
+pub const STARTUP_GRACE_SECS: u64 = 6;
+pub const CRITICAL_PING_MS: u32 = 2000;
+pub const FAILOVER_COOLDOWN_SECS: u64 = 15;
+pub const MAX_FAILOVERS_PER_WINDOW: usize = 3;
+pub const FAILOVER_WINDOW_SECS: u64 = 180;
+pub const WAITING_FOR_PEER_MAX_HOLD_SECS: u64 = 60;
+pub const STALL_FAILOVER_SECS: u64 = 12;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StabilityAction {
+    Healthy,
+    AutoFailover { reason: String, mark_cooldown: bool },
+    EmergencyRelease { reason: String },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EconomyDecision {
+    pub release_reason: Option<String>,
+    pub countdown_secs: Option<u64>,
+    pub hold_note: Option<String>,
+}
+
+pub struct StabilityInput<'a> {
+    pub now: Instant,
+    pub tunnel_uptime_secs: u64,
+    pub telemetry: &'a RustCordTelemetry,
+    pub wiresock_handshake_failed: bool,
+    pub wiresock_error_detail: Option<&'a str>,
+    pub auto_failover_enabled: bool,
+    pub failover_timestamps: &'a [Instant],
+    pub economy_mode: EconomyMode,
+}
+
+/// Evaluates whether the active tunnel is experiencing instability (5000ms ping,
+/// disconnect/rejoin storm, WireSock handshake failure, sustained stream stall,
+/// or severe voice packet loss) and should automatically rotate to another route.
+pub fn evaluate_tunnel_stability(input: &StabilityInput<'_>) -> StabilityAction {
+    if !input.auto_failover_enabled {
+        return StabilityAction::Healthy;
+    }
+    if input.tunnel_uptime_secs < STARTUP_GRACE_SECS {
+        return StabilityAction::Healthy;
+    }
+
+    // Thrash guard: respect minimum cooldown between consecutive actions
+    if let Some(&last) = input.failover_timestamps.last() {
+        if input.now.saturating_duration_since(last) < Duration::from_secs(FAILOVER_COOLDOWN_SECS) {
+            return StabilityAction::Healthy;
+        }
+    }
+    let recent_count = input
+        .failover_timestamps
+        .iter()
+        .filter(|&&t| input.now.saturating_duration_since(t) < Duration::from_secs(FAILOVER_WINDOW_SECS))
+        .count();
+
+    let instability_reason: Option<String> = if input.wiresock_handshake_failed {
+        // 1. WireSock handshake/transport failure detected directly in wiresock-runtime.log
+        let detail = input
+            .wiresock_error_detail
+            .unwrap_or("timeout no handshake WireGuard");
+        Some(format!("Falha no WireSock ({detail})"))
+    } else if let (Some(rtt), Some(at)) = (
+        input.telemetry.last_udp_ping_ms,
+        input.telemetry.last_udp_ping_at,
+    ) && rtt >= CRITICAL_PING_MS
+        && input.now.saturating_duration_since(at) < Duration::from_secs(20)
+    {
+        // 2. Critical ping spike (>= 2000ms, e.g., the 5000ms Brazil disconnect bug)
+        Some(format!("Pico crítico de ping UDP ({rtt} ms)"))
+    } else if input.telemetry.voice_timed_out {
+        // 3a. Voice timeout
+        Some("Servidor de voz não respondeu (RTC travado)".into())
+    } else {
+        // 3b. Disconnect/rejoin storm (>= 2 disconnects in 30s)
+        let disconnects_30s = input
+            .telemetry
+            .voice_disconnect_times
+            .iter()
+            .filter(|&&t| input.now.saturating_duration_since(t) < Duration::from_secs(30))
+            .count();
+        if disconnects_30s >= 2 {
+            Some(format!("Instabilidade na voz ({disconnects_30s} quedas em 30s)"))
+        } else if input.telemetry.watch_phase == WatchPhase::StuckZeroKbps
+            && input
+                .telemetry
+                .stuck_since
+                .is_some_and(|s| input.now.saturating_duration_since(s) >= Duration::from_secs(STALL_FAILOVER_SECS))
+        {
+            // 4a. Sustained 0 kbps stall while VPN is active
+            Some("Stream travada em 0 kbps com VPN ativa".into())
+        } else if !input.telemetry.waiting_for_peer
+            && input
+                .telemetry
+                .video_stalled_at
+                .is_some_and(|s| input.now.saturating_duration_since(s) >= Duration::from_secs(STALL_FAILOVER_SECS))
+        {
+            // 4b. Sustained video stall while VPN is active
+            Some("Vídeo travado sem quadros novos com VPN ativa".into())
+        } else if input.economy_mode == EconomyMode::Off
+            && input
+                .telemetry
+                .voice_health_at
+                .is_some_and(|h| input.now.saturating_duration_since(h) < Duration::from_secs(45))
+            && input.telemetry.voice_packets_rx >= 100
+            && input.telemetry.voice_loss_pct >= 15
+        {
+            // 5. Severe packet loss on voice while NOT about to release via Economy Mode
+            Some(format!(
+                "Perda severa de voz ({}% em {} pacotes)",
+                input.telemetry.voice_loss_pct, input.telemetry.voice_packets_rx
+            ))
+        } else {
+            None
+        }
+    };
+
+    let Some(reason) = instability_reason else {
+        return StabilityAction::Healthy;
+    };
+
+    if recent_count >= MAX_FAILOVERS_PER_WINDOW {
+        StabilityAction::EmergencyRelease {
+            reason: format!(
+                "Instabilidade persistente após {recent_count} trocas — VPN liberada por segurança para rede direta ({reason})"
+            ),
+        }
+    } else {
+        StabilityAction::AutoFailover {
+            reason: format!("{reason} — trocando de rota automaticamente…"),
+            mark_cooldown: true,
+        }
+    }
+}
+
+/// Evaluates Economy Mode release timing.
+/// Holds the VPN while RustCord 0.4.60 reports `waiting_for_peer` (no video is encoded yet).
+pub fn evaluate_economy_release(
+    now: Instant,
+    tunnel_elapsed_secs: u64,
+    mode: EconomyMode,
+    economy_delay_secs: u32,
+    fixed_timer_secs: u32,
+    telemetry: &RustCordTelemetry,
+) -> EconomyDecision {
+    match mode {
+        EconomyMode::Off => EconomyDecision {
+            release_reason: None,
+            countdown_secs: None,
+            hold_note: None,
+        },
+        EconomyMode::FixedTimer => {
+            let target = fixed_timer_secs as u64;
+            if tunnel_elapsed_secs >= target {
+                EconomyDecision {
+                    release_reason: Some(format!(
+                        "Modo Economia: timer de {target}s concluído — VPN liberada para ping baixo!"
+                    )),
+                    countdown_secs: None,
+                    hold_note: None,
+                }
+            } else {
+                EconomyDecision {
+                    release_reason: None,
+                    countdown_secs: Some(target - tunnel_elapsed_secs),
+                    hold_note: None,
+                }
+            }
+        }
+        EconomyMode::OnVideoFlow => {
+            if telemetry.is_broadcasting && telemetry.waiting_for_peer {
+                let held = telemetry
+                    .waiting_for_peer_since
+                    .map(|t| now.saturating_duration_since(t).as_secs())
+                    .unwrap_or(0);
+                if held < WAITING_FOR_PEER_MAX_HOLD_SECS {
+                    return EconomyDecision {
+                        release_reason: None,
+                        countdown_secs: None,
+                        hold_note: Some(format!(
+                            "Aguardando 1º espectador para liberar VPN… ({held}s / {WAITING_FOR_PEER_MAX_HOLD_SECS}s)"
+                        )),
+                    };
+                }
+            }
+            if let Some(since) = telemetry.video_flowing_since {
+                let stable = now.saturating_duration_since(since).as_secs();
+                let target = economy_delay_secs as u64;
+                if stable >= target {
+                    let label = if telemetry.is_broadcasting {
+                        "sua Go Live fluindo"
+                    } else {
+                        "vídeo fluindo"
+                    };
+                    return EconomyDecision {
+                        release_reason: Some(format!(
+                            "Modo Economia: {label} ({}fps / {}kbps) — VPN liberada para ping baixo!",
+                            telemetry.last_fps, telemetry.last_kbps
+                        )),
+                        countdown_secs: None,
+                        hold_note: None,
+                    };
+                }
+                return EconomyDecision {
+                    release_reason: None,
+                    countdown_secs: Some(target - stable),
+                    hold_note: None,
+                };
+            }
+            EconomyDecision {
+                release_reason: None,
+                countdown_secs: None,
+                hold_note: None,
+            }
+        }
+        EconomyMode::OnWatchConnected => {
+            if telemetry.is_broadcasting && telemetry.waiting_for_peer {
+                return EconomyDecision {
+                    release_reason: None,
+                    countdown_secs: None,
+                    hold_note: Some("Aguardando 1º espectador para liberar VPN…".into()),
+                };
+            }
+            if let Some(since) = telemetry.watch_connected_at {
+                let stable = now.saturating_duration_since(since).as_secs();
+                let target = economy_delay_secs as u64;
+                if stable >= target {
+                    return EconomyDecision {
+                        release_reason: Some(format!(
+                            "Modo Economia: stream conectada há {stable}s — VPN liberada para ping baixo!"
+                        )),
+                        countdown_secs: None,
+                        hold_note: None,
+                    };
+                }
+                return EconomyDecision {
+                    release_reason: None,
+                    countdown_secs: Some(target - stable),
+                    hold_note: None,
+                };
+            }
+            EconomyDecision {
+                release_reason: None,
+                countdown_secs: None,
+                hold_note: None,
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn base_input<'a>(
+        now: Instant,
+        telemetry: &'a RustCordTelemetry,
+        failovers: &'a [Instant],
+    ) -> StabilityInput<'a> {
+        StabilityInput {
+            now,
+            tunnel_uptime_secs: 20,
+            telemetry,
+            wiresock_handshake_failed: false,
+            wiresock_error_detail: None,
+            auto_failover_enabled: true,
+            failover_timestamps: failovers,
+            economy_mode: EconomyMode::OnVideoFlow,
+        }
+    }
+
+    #[test]
+    fn triggers_failover_on_5000ms_ping_spike() {
+        let now = Instant::now();
+        let mut tel = RustCordTelemetry::default();
+        tel.last_udp_ping_ms = Some(5012);
+        tel.last_udp_ping_at = Some(now - Duration::from_secs(2));
+        let action = evaluate_tunnel_stability(&base_input(now, &tel, &[]));
+        assert!(matches!(action, StabilityAction::AutoFailover { .. }));
+    }
+
+    #[test]
+    fn respects_startup_grace_and_cooldown() {
+        let now = Instant::now();
+        let mut tel = RustCordTelemetry::default();
+        tel.last_udp_ping_ms = Some(5000);
+        tel.last_udp_ping_at = Some(now);
+
+        let mut inp = base_input(now, &tel, &[]);
+        inp.tunnel_uptime_secs = 2;
+        assert_eq!(evaluate_tunnel_stability(&inp), StabilityAction::Healthy);
+
+        let recent_cooldown = [now - Duration::from_secs(5)];
+        let inp2 = base_input(now, &tel, &recent_cooldown);
+        assert_eq!(evaluate_tunnel_stability(&inp2), StabilityAction::Healthy);
+    }
+
+    #[test]
+    fn triggers_emergency_release_after_max_failovers() {
+        let now = Instant::now();
+        let mut tel = RustCordTelemetry::default();
+        tel.last_udp_ping_ms = Some(5000);
+        tel.last_udp_ping_at = Some(now);
+
+        let exhausted = [
+            now - Duration::from_secs(120),
+            now - Duration::from_secs(70),
+            now - Duration::from_secs(20),
+        ];
+        let action = evaluate_tunnel_stability(&base_input(now, &tel, &exhausted));
+        assert!(matches!(action, StabilityAction::EmergencyRelease { .. }));
+    }
+
+    #[test]
+    fn triggers_failover_on_disconnect_storm_and_wiresock_error() {
+        let now = Instant::now();
+        let mut tel = RustCordTelemetry::default();
+        tel.voice_disconnect_times.push_back(now - Duration::from_secs(10));
+        tel.voice_disconnect_times.push_back(now - Duration::from_secs(3));
+        assert!(matches!(
+            evaluate_tunnel_stability(&base_input(now, &tel, &[])),
+            StabilityAction::AutoFailover { .. }
+        ));
+
+        let tel_clean = RustCordTelemetry::default();
+        let mut inp = base_input(now, &tel_clean, &[]);
+        inp.wiresock_handshake_failed = true;
+        inp.wiresock_error_detail = Some("handshake timeout");
+        assert!(matches!(
+            evaluate_tunnel_stability(&inp),
+            StabilityAction::AutoFailover { .. }
+        ));
+    }
+
+    #[test]
+    fn economy_holds_while_waiting_for_peer_then_releases_when_flowing() {
+        let now = Instant::now();
+        let mut tel = RustCordTelemetry::default();
+        tel.is_broadcasting = true;
+        tel.waiting_for_peer = true;
+        tel.waiting_for_peer_since = Some(now - Duration::from_secs(12));
+
+        let d1 = evaluate_economy_release(now, 15, EconomyMode::OnVideoFlow, 5, 25, &tel);
+        assert!(d1.release_reason.is_none());
+        assert!(d1.hold_note.is_some());
+
+        tel.waiting_for_peer = false;
+        tel.video_flowing_since = Some(now - Duration::from_secs(6));
+        tel.last_fps = 60;
+        tel.last_kbps = 4500;
+        let d2 = evaluate_economy_release(now, 25, EconomyMode::OnVideoFlow, 5, 25, &tel);
+        assert!(d2.release_reason.is_some());
+    }
+}
