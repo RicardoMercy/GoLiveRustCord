@@ -66,11 +66,9 @@ fn main() {
     }
 
     let post_update = args.iter().any(|a| a == "--post-update");
+    updater::cleanup_old_binaries();
     if post_update {
-        updater::cleanup_old_binaries();
-    } else {
-        // Silent opportunistic sweep of any leftover .old/.tmp from an earlier swap
-        updater::cleanup_old_binaries();
+        updater::sync_helper_service_if_outdated();
     }
 
     // On-demand thin GUI client spawned by tray_host
@@ -238,7 +236,7 @@ fn quit_existing_instance() {
         unsafe {
             let _ = PostMessageW(ipc, tray_host::WM_QUIT_APP, 0, 0);
         }
-        for _ in 0..50 {
+        for _ in 0..100 {
             std::thread::sleep(Duration::from_millis(100));
             if find_ipc().is_null() {
                 break;
@@ -290,6 +288,7 @@ fn attach_parent_console() {
         let _ = windows_sys::Win32::System::Console::AttachConsole(
             windows_sys::Win32::System::Console::ATTACH_PARENT_PROCESS,
         );
+        win32::set_console_utf8();
     }
 }
 
@@ -341,8 +340,39 @@ fn run_cli_mode(args: &[String]) {
             "=== GoLive RustCord v{} — Teste de latência ICMP ===",
             env!("CARGO_PKG_VERSION")
         );
+        let mut unique_hosts: Vec<String> = Vec::new();
         for r in &routes {
-            let icmp = ping_host(&r.endpoint_host, 2);
+            if !unique_hosts
+                .iter()
+                .any(|h| h.eq_ignore_ascii_case(&r.endpoint_host))
+            {
+                unique_hosts.push(r.endpoint_host.clone());
+            }
+        }
+        let handles: Vec<_> = unique_hosts
+            .into_iter()
+            .map(|h| {
+                std::thread::spawn(move || {
+                    let res = ping_host(&h, 2);
+                    (h, res)
+                })
+            })
+            .collect();
+        let mut results: std::collections::HashMap<String, ping::PingResult> =
+            std::collections::HashMap::new();
+        for h in handles {
+            if let Ok((host, res)) = h.join() {
+                results.insert(host.to_ascii_lowercase(), res);
+            }
+        }
+        for r in &routes {
+            let icmp = results
+                .get(&r.endpoint_host.to_ascii_lowercase())
+                .cloned()
+                .unwrap_or(ping::PingResult {
+                    avg_ms: None,
+                    loss_pct: 100,
+                });
             println!(
                 "  - [{}|{}] {} ({}) | ICMP={}ms/{}%loss",
                 r.source.badge(),
@@ -357,7 +387,18 @@ fn run_cli_mode(args: &[String]) {
     }
 
     if args.iter().any(|a| a == "--diagnose") {
-        let logger = logger::AppLogger::new(&data_dir);
+        let disk_logs = logger::read_recent_entries_from_disk(&data_dir, 120);
+        let ws_runtime_logs: Vec<String> = std::fs::read_to_string(config::runtime_log_path(&data_dir))
+            .map(|raw| {
+                let lines: Vec<String> = raw
+                    .lines()
+                    .filter(|l| !l.trim().is_empty())
+                    .map(redact_secrets)
+                    .collect();
+                let start = lines.len().saturating_sub(60);
+                lines[start..].to_vec()
+            })
+            .unwrap_or_default();
         let dns_res = resolve_discord_disallowed_ips_detailed(
             settings.tunnel_ipv6,
             settings.keep_gateway_direct,
@@ -378,8 +419,8 @@ fn run_cli_mode(args: &[String]) {
             cooldown_route_ids: Vec::new(),
             settings,
             telemetry: tailer.telemetry,
-            logs: logger.recent(),
-            ws_runtime_logs: Vec::new(),
+            logs: disk_logs,
+            ws_runtime_logs,
             active_elapsed_secs: None,
             economy_countdown_secs: None,
             economy_hold_note: None,

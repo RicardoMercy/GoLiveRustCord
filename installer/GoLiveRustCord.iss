@@ -3,13 +3,14 @@
 #endif
 
 #ifndef AppVersion
-  #define AppVersion "0.1.0"
+  #define AppVersion "0.2.0"
 #endif
 
 [Setup]
 AppId=GoLiveRustCord
 AppName=GoLive RustCord
 AppVersion={#AppVersion}
+UninstallDisplayName=GoLive RustCord
 VersionInfoVersion={#AppVersion}.0
 AppPublisher=RicardoMercy
 AppPublisherURL=https://github.com/RicardoMercy/GoLiveRustCord
@@ -168,6 +169,7 @@ begin
   Result := False;
   if Clean = '' then exit;
   if not PathIsRooted(Clean) then exit;
+  if Copy(Clean, 1, 2) = '\\' then exit;
   if PathHasInvalidCharacters(Clean, True) then exit;
   if Pos('"', Clean) > 0 then exit;
   { Never allow deleting a drive root like C:\ or critical Windows/user roots }
@@ -179,6 +181,19 @@ begin
   if CompareText(Clean, RemoveBackslashUnlessRoot(ExpandConstant('{commonpf64}'))) = 0 then exit;
   if CompareText(Clean, RemoveBackslashUnlessRoot(ExpandConstant('{commonpf32}'))) = 0 then exit;
   if CompareText(Clean, RemoveBackslashUnlessRoot(ExpandConstant('{commonappdata}'))) = 0 then exit;
+  if CompareText(Clean, RemoveBackslashUnlessRoot(ExpandConstant('{userdesktop}'))) = 0 then exit;
+  if CompareText(Clean, RemoveBackslashUnlessRoot(ExpandConstant('{userdocs}'))) = 0 then exit;
+  if CompareText(Clean, RemoveBackslashUnlessRoot(ExpandConstant('{app}'))) = 0 then exit;
+  if (ProfileDir <> '') and (
+     (CompareText(Clean, ProfileDir + '\Desktop') = 0) or
+     (CompareText(Clean, ProfileDir + '\Documents') = 0) or
+     (CompareText(Clean, ProfileDir + '\Downloads') = 0) or
+     (CompareText(Clean, ProfileDir + '\Pictures') = 0) or
+     (CompareText(Clean, ProfileDir + '\Videos') = 0) or
+     (CompareText(Clean, ProfileDir + '\Music') = 0) or
+     (CompareText(Clean, ProfileDir + '\OneDrive') = 0) or
+     (CompareText(Clean, ProfileDir + '\AppData') = 0)) then
+    exit;
   Rel := Copy(Clean, 4, Length(Clean) - 3);
   if (CompareText(Rel, 'Windows') = 0) or
      (CompareText(Rel, 'Program Files') = 0) or
@@ -288,7 +303,7 @@ begin
   if Ipc <> 0 then
     PostMessage(Ipc, $8003 { WM_APP + 3 = WM_QUIT_APP }, 0, 0);
 
-  for I := 1 to 50 do
+  for I := 1 to 100 do
   begin
     Sleep(100);
     if not IsGoLiveRunning then
@@ -422,6 +437,15 @@ begin
           mbInformation,
           MB_OK
         );
+      end
+      else if (not NeedWs) and ExecOk and (ErrorCode = 3) then
+      begin
+        MsgBox(
+          'O serviço sob demanda não pôde ser configurado (código 3).' + #13#10#13#10 +
+          'O GoLive RustCord foi instalado normalmente, mas o Windows pode pedir permissão de administrador ao ligar o túnel.',
+          mbInformation,
+          MB_OK
+        );
       end;
     end;
   end;
@@ -457,6 +481,7 @@ var
   AppDir: String;
   AppExe: String;
   ErrorCode: Integer;
+  FindRec: TFindRec;
 begin
   if CurUninstallStep = usUninstall then
   begin
@@ -481,10 +506,22 @@ begin
     if (DefaultData <> '') and IsSafeDataDir(DefaultData) and DirExists(DefaultData) then
       DelTree(DefaultData, True, True, True);
 
-    { Clean any temporary WireSock installer download folder }
+    { Clean any temporary WireSock installer or activation download folders }
     TempSetup := ExpandConstant('{localappdata}\Temp\golive-rustcord-ws-setup');
     if DirExists(TempSetup) then
       DelTree(TempSetup, True, True, True);
+    if FindFirst(ExpandConstant('{localappdata}\Temp\golive-rustcord-*'), FindRec) then
+    begin
+      try
+        repeat
+          if (FindRec.Name <> '.') and (FindRec.Name <> '..') and
+             ((FindRec.Attributes and FILE_ATTRIBUTE_DIRECTORY) <> 0) then
+            DelTree(ExpandConstant('{localappdata}\Temp\') + FindRec.Name, True, True, True);
+        until not FindNext(FindRec);
+      finally
+        FindClose(FindRec);
+      end;
+    end;
 
     { Clean install directory if empty }
     AppDir := RemoveBackslashUnlessRoot(ExpandConstant('{app}'));

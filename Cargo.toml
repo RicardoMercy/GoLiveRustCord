@@ -1,6 +1,6 @@
 [package]
 name = "golive-rustcord"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "Bypass do Go Live para RustCord no Windows."
 license = "GPL-3.0-or-later"
@@ -16,7 +16,7 @@ serde_json = "1"
 tray-icon = "0.20"
 global-hotkey = "0.7"
 sha2 = "0.10"
-chrono = "0.4"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = [

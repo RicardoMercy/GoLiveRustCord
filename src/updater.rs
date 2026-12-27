@@ -103,7 +103,7 @@ impl UpdateProgress {
 
 pub enum UpdateEvent {
     Checked {
-        update: Option<AvailableUpdate>,
+        update: Option<Box<AvailableUpdate>>,
         latest_version: String,
         wiresock_latest: Option<crate::wiresock::WireSockReleaseInfo>,
         silent: bool,
@@ -177,6 +177,9 @@ impl UpdateTask {
     }
 
     pub fn cancel(&mut self) {
+        if self.phase() == UpdatePhase::Applying {
+            return;
+        }
         self.cancel.store(true, Ordering::Release);
         self.pending = None;
         self.silent_active = false;
@@ -222,10 +225,15 @@ impl UpdateTask {
         }
 
         thread::spawn(move || {
-            let ws_latest = crate::wiresock::fetch_latest_wiresock_release(&cancel).ok();
-            let ev = match check_for_update(&cancel) {
+            let ws_cancel = Arc::clone(&cancel);
+            let ws_handle = thread::spawn(move || {
+                crate::wiresock::fetch_latest_wiresock_release(&ws_cancel).ok()
+            });
+            let app_res = check_for_update(&cancel);
+            let ws_latest = ws_handle.join().ok().flatten();
+            let ev = match app_res {
                 Ok((Some(avail), latest)) => UpdateEvent::Checked {
-                    update: Some(avail),
+                    update: Some(Box::new(avail)),
                     latest_version: latest,
                     wiresock_latest: ws_latest,
                     silent,
@@ -302,6 +310,7 @@ impl UpdateTask {
                         self.progress.reset(UpdatePhase::Idle, 0);
                         self.is_error = false;
                         if let Some(avail) = update {
+                            let avail = *avail;
                             self.status = format!(
                                 "Nova versão v{} disponível ({}).",
                                 avail.manifest.version,
@@ -458,6 +467,8 @@ fn resolve_redirect(base: &ParsedHttpsUrl, location: &str) -> Result<String, Str
     let loc = location.trim();
     if loc.starts_with("https://") {
         Ok(loc.to_string())
+    } else if loc.starts_with("//") {
+        Ok(format!("https:{loc}"))
     } else if loc.starts_with('/') {
         Ok(format!("https://{}{}", base.host, loc))
     } else {
@@ -660,13 +671,13 @@ fn download_and_swap(
 }
 
 /// If installed via the Inno Setup per-user installer, keep Windows Settings -> Installed Apps
-/// `DisplayVersion` in sync after an instant in-place 1-click update. No-op for portable users.
+/// `DisplayVersion` and `DisplayName` in sync after an instant in-place 1-click update.
 fn sync_uninstall_display_version(version: &str) {
     #[cfg(windows)]
     {
         use windows_sys::Win32::System::Registry::HKEY_CURRENT_USER;
-        if crate::win32::read_registry_sz(HKEY_CURRENT_USER, UNINSTALL_REG_SUBKEY, "DisplayName")
-            .is_some()
+        if let Some(dn) =
+            crate::win32::read_registry_sz(HKEY_CURRENT_USER, UNINSTALL_REG_SUBKEY, "DisplayName")
         {
             let _ = crate::win32::write_registry_sz(
                 HKEY_CURRENT_USER,
@@ -674,11 +685,44 @@ fn sync_uninstall_display_version(version: &str) {
                 "DisplayVersion",
                 version,
             );
+            if dn.starts_with("GoLive RustCord") && dn != "GoLive RustCord" {
+                let _ = crate::win32::write_registry_sz(
+                    HKEY_CURRENT_USER,
+                    UNINSTALL_REG_SUBKEY,
+                    "DisplayName",
+                    "GoLive RustCord",
+                );
+            }
         }
     }
     #[cfg(not(windows))]
     {
         let _ = version;
+    }
+}
+
+/// After an in-place 1-click update (`--post-update`), refreshes `GoLiveRustCord-Helper.exe`
+/// in Program Files if its PE version lags behind the running app binary.
+pub fn sync_helper_service_if_outdated() {
+    #[cfg(windows)]
+    {
+        if !crate::win32::is_tunnel_service_installed() {
+            return;
+        }
+        let Ok(current_exe) = std::env::current_exe() else {
+            return;
+        };
+        let helper_exe = crate::win32::helper_service_exe_path();
+        let cur_ver = crate::win32::read_pe_file_version(&current_exe);
+        let helper_ver = crate::win32::read_pe_file_version(&helper_exe);
+        if cur_ver.is_some() && cur_ver != helper_ver {
+            if let Ok(Some(h)) =
+                crate::win32::shell_execute_runas(&current_exe, "--install-service")
+            {
+                let _ = crate::win32::wait_handle_exit_code(h, 20_000);
+                crate::win32::close_handle(h);
+            }
+        }
     }
 }
 

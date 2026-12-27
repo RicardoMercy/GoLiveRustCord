@@ -7,6 +7,8 @@ use std::time::{Duration, Instant};
 
 pub const DEFAULT_WG_MTU: u16 = 1380;
 const MTU_CACHE_TTL: Duration = Duration::from_secs(15 * 60);
+const DF_PROBE_TIMEOUT_MS: u32 = 700;
+static PREWARM_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 
 #[derive(Clone, Copy, Debug)]
 struct CachedMtu {
@@ -95,7 +97,22 @@ pub fn invalidate_mtu_cache() {
     }
 }
 
-fn select_mtu_from_probes(mut probe_mtu: impl FnMut(u16) -> IcmpDfProbe) -> u16 {
+fn select_mtu_from_probes_capped(nic_cap: u16, mut probe_mtu: impl FnMut(u16) -> IcmpDfProbe) -> u16 {
+    let cap = nic_cap.clamp(1280, 1380);
+    if cap < 1380 {
+        if cap >= 1360 {
+            let p = probe_mtu(1360);
+            if matches!(p, IcmpDfProbe::Success(_)) {
+                return 1360;
+            }
+            if matches!(p, IcmpDfProbe::Failed) && matches!(probe_mtu(1280), IcmpDfProbe::Failed) {
+                return 1360;
+            }
+            return 1280;
+        }
+        return 1280;
+    }
+
     let first = probe_mtu(1380);
     let initial = match first {
         IcmpDfProbe::Success(_) => return 1380,
@@ -126,9 +143,14 @@ fn select_mtu_from_probes(mut probe_mtu: impl FnMut(u16) -> IcmpDfProbe) -> u16 
     }
 }
 
+#[cfg(test)]
+fn select_mtu_from_probes(probe_mtu: impl FnMut(u16) -> IcmpDfProbe) -> u16 {
+    select_mtu_from_probes_capped(1380, probe_mtu)
+}
+
 /// Automatically discovers the safest WireGuard inner MTU (1380 / 1360 / 1280) for `host`
-/// using native Win32 Don't-Fragment ICMP probes (`iphlpapi.dll`), cached per host for 15 min.
-/// Checks `cancel` before each probe and never pollutes the cache if cancelled.
+/// using local NIC MTU upper bound + native Win32 Don't-Fragment ICMP probes (`iphlpapi.dll`),
+/// cached per host for 15 min. Checks `cancel` before each probe and never pollutes the cache if cancelled.
 pub fn discover_optimal_wg_mtu_cancellable(host: &str, cancel: Option<&AtomicBool>) -> u16 {
     let trimmed = host.trim();
     if trimmed.is_empty()
@@ -147,15 +169,18 @@ pub fn discover_optimal_wg_mtu_cancellable(host: &str, cancel: Option<&AtomicBoo
     let Some(ip) = resolve_ipv4(trimmed) else {
         return DEFAULT_WG_MTU;
     };
+    let nic_cap = win32::best_interface_mtu_ipv4(ip)
+        .map(|m| m.saturating_sub(60).clamp(1280, 1380) as u16)
+        .unwrap_or(1380);
     let mut was_cancelled = false;
-    let mtu = select_mtu_from_probes(|candidate| {
+    let mtu = select_mtu_from_probes_capped(nic_cap, |candidate| {
         if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
             was_cancelled = true;
             return IcmpDfProbe::Failed;
         }
         // WireGuard IPv4 adds 60B outer overhead vs 28B ICMP -> inner MTU + 32B payload.
         let payload_len = candidate as usize + 32;
-        win32::icmp_probe_df_ipv4(ip, payload_len, 450)
+        win32::icmp_probe_df_ipv4(ip, payload_len, DF_PROBE_TIMEOUT_MS)
     });
     if was_cancelled || cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
         return DEFAULT_WG_MTU;
@@ -177,7 +202,8 @@ pub fn discover_optimal_wg_mtu(host: &str) -> u16 {
     discover_optimal_wg_mtu_cancellable(host, None)
 }
 
-/// Pre-warms the PMTU cache in the background (max 6 unique hosts) so connecting takes 0 ms.
+/// Pre-warms the PMTU cache in parallel in the background (max 6 unique hosts, single in-flight guard)
+/// so connecting takes 0 ms.
 pub fn prewarm_wg_mtu_hosts(hosts: Vec<String>) {
     let mut seen = HashSet::new();
     let unique: Vec<String> = hosts
@@ -199,11 +225,25 @@ pub fn prewarm_wg_mtu_hosts(hosts: Vec<String>) {
     if unique.is_empty() {
         return;
     }
+    if PREWARM_IN_FLIGHT
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
     std::thread::spawn(move || {
         win32::set_current_thread_below_normal();
+        let mut handles = Vec::with_capacity(unique.len());
         for host in unique {
-            let _ = discover_optimal_wg_mtu(&host);
+            handles.push(std::thread::spawn(move || {
+                win32::set_current_thread_below_normal();
+                let _ = discover_optimal_wg_mtu(&host);
+            }));
         }
+        for h in handles {
+            let _ = h.join();
+        }
+        PREWARM_IN_FLIGHT.store(false, Ordering::Release);
     });
 }
 
@@ -319,6 +359,18 @@ mod tests {
         );
         // Endpoint blocks large ICMP altogether -> safe default 1380.
         assert_eq!(select_mtu_from_probes(|_| IcmpDfProbe::Failed), 1380);
+        // NIC MTU upper bound caps immediately without probing 1380.
+        assert_eq!(
+            select_mtu_from_probes_capped(1360, |m| {
+                assert!(m <= 1360);
+                IcmpDfProbe::Success(20)
+            }),
+            1360
+        );
+        assert_eq!(
+            select_mtu_from_probes_capped(1280, |_| panic!("must not probe when nic_cap == 1280")),
+            1280
+        );
     }
 
     #[test]

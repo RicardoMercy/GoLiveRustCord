@@ -2,12 +2,12 @@ use crate::autostart;
 use crate::config::{
     app_data_dir, cmd_flag_path, custom_routes_dir, ensure_device_seed, import_custom_conf,
     load_all_routes, load_settings, pick_next_route_with_cooldown, resolve_selected_route,
-    resolve_selected_route_with_cooldown, runtime_log_path, save_settings, stop_flag_path,
-    wiresock_config_path, AppSettings, EconomyMode, RouteProfile,
+    resolve_selected_route_with_cooldown, route_dedupe_key, runtime_log_path, save_settings,
+    stop_flag_path, wiresock_config_path, AppSettings, EconomyMode, RouteProfile,
 };
 use crate::discovery::{
-    discover_rustcord, kill_rustcord_only, launch_rustcord_native, running_rustcord_pids,
-    RustCordInstall,
+    discover_rustcord, discover_rustcord_with_procs, kill_rustcord_only, launch_rustcord_native,
+    running_rustcord_pids, validate_rustcord_path, RustCordInstall,
 };
 use crate::icon::IconTone;
 use crate::logger::{install_panic_hook, redact_secrets, sanitize_path, AppLogger, LogEntry};
@@ -23,9 +23,10 @@ use crate::wg_sanitize::{
 };
 use crate::win32;
 use crate::wiresock::{
-    detect_wiresock_sdk, download_and_install_wiresock, inspect_wiresock_ownership,
-    restore_network, start_wiresock_supervised, ActiveTunnelHandle, ExternalWireSockState,
-    WireSockLogTailer, WireSockSdkInfo,
+    cleanup_stale_temp_dirs, detect_wiresock_sdk, download_and_install_wiresock,
+    inspect_wiresock_ownership, inspect_wiresock_ownership_with_procs, restore_network,
+    start_wiresock_supervised, ActiveTunnelHandle, ExternalWireSockState, WireSockLogTailer,
+    WireSockSdkInfo,
 };
 use chrono::Local;
 use std::collections::HashMap;
@@ -131,6 +132,7 @@ pub enum ControllerCmd {
     ClearNotice,
     OpenDataDir,
     OpenRoutesDir,
+    SystemResumed,
     Shutdown,
 }
 
@@ -155,6 +157,15 @@ impl ControllerHandle {
             s.status.icon_tone(),
             s.status.short_label(),
             matches!(s.status, TunnelStatus::Active { .. }),
+        )
+    }
+
+    pub fn hotkey_config(&self) -> (bool, bool, String) {
+        let s = self.state.lock().unwrap();
+        (
+            s.settings.hotkey_enabled,
+            s.hotkey_paused,
+            s.settings.hotkey_shortcut.clone(),
         )
     }
 
@@ -199,6 +210,12 @@ pub fn build_diagnostic_report_from_snapshot(s: &SharedSnapshot) -> String {
     let os_ver = win32::os_version_string();
     let elevated = win32::is_process_elevated();
     let autostart_on = autostart::is_enabled();
+    let helper_ver = if win32::is_tunnel_service_installed() {
+        win32::read_pe_product_version(&win32::helper_service_exe_path())
+            .unwrap_or_else(|| "?".into())
+    } else {
+        "ausente".into()
+    };
 
     let rc_path = s
         .rustcord
@@ -254,9 +271,10 @@ pub fn build_diagnostic_report_from_snapshot(s: &SharedSnapshot) -> String {
     let mut report = String::with_capacity(8192);
     report.push_str("=== GoLiveRustCord Diagnostico Completo (sanitizado) ===\n");
     report.push_str(&format!(
-        "gerado_em: {}\nversao_app: {}\nos: {}\nelevado: {} | autostart: {} | ram: {} | uptime: {}s\n",
+        "gerado_em: {}\nversao_app: {} (helper={})\nos: {}\nelevado: {} | autostart: {} | ram: {} | uptime: {}s\n",
         Local::now().format("%Y-%m-%d %H:%M:%S%.3f"),
         env!("CARGO_PKG_VERSION"),
+        helper_ver,
         os_ver,
         elevated,
         autostart_on,
@@ -439,17 +457,11 @@ pub fn spawn_controller(
 
     // Perform fast synchronous native Win32 discovery (<1ms, 0 subprocesses) BEFORE creating
     // the initial snapshot so the GUI never flashes "WireSock não instalado" on the first frame.
+    // Slow cleanup (stopping any leftover service / temp dirs / DNS prewarm) runs inside worker_loop!
     let rc_init = discover_rustcord(settings.manual_rustcord_path.as_deref());
     let pids_init = running_rustcord_pids();
     let ws_init = detect_wiresock_sdk();
     let ws_cfg_init = wiresock_config_path(&data_dir);
-    if matches!(
-        win32::query_service_state(win32::TUNNEL_SERVICE_NAME),
-        win32::ServiceQueryResult::Running { .. }
-    ) {
-        logger.info("wiresock", "Encerrando sessão anterior do serviço sob demanda…");
-        let _ = win32::stop_tunnel_service();
-    }
     let ext_init = inspect_wiresock_ownership(&ws_cfg_init, None);
     let allowed_init = format_allowed_apps(&rustcord_allowed_apps(
         rc_init.as_ref().map(|r| r.exe_path.as_path()),
@@ -556,19 +568,26 @@ fn worker_loop(
     let mut adaptive_locked_continuous = false;
     let mut standby_recovery_count: u32 = 0;
     let mut standby_idle_since: Option<Instant> = None;
-    let mut ping_result_rx: Option<Receiver<(usize, Option<u32>, u32)>> = None;
+    let mut ping_result_rx: Option<Receiver<(String, Option<u32>, u32)>> = None;
     let mut ping_remaining: usize = 0;
     let mut ping_silent = false;
     let mut route_cooldowns: HashMap<String, Instant> = HashMap::new();
     let mut failover_timestamps: Vec<Instant> = Vec::new();
     let mut force_safe_mtu_1280 = false;
+    let mut dismissed_alert: Option<String> = None;
+    let mut last_log_revision: u64 = u64::MAX;
     let mut last_tray_sig: Option<(IconTone, &'static str, bool)> = None;
     let mut last_pushed_elapsed: Option<u64> = None;
     let mut last_pushed_countdown: Option<u64> = None;
     let mut last_pushed_hold: Option<String> = None;
     let mut last_pushed_alert: Option<String> = None;
 
-    let refresh_logs = |state: &Arc<Mutex<SharedSnapshot>>, logger: &AppLogger| {
+    let mut refresh_logs = |state: &Arc<Mutex<SharedSnapshot>>, logger: &AppLogger| {
+        let rev = logger.revision();
+        if rev == last_log_revision {
+            return;
+        }
+        last_log_revision = rev;
         if let Ok(mut s) = state.lock() {
             s.logs = logger.recent();
         }
@@ -592,6 +611,18 @@ fn worker_loop(
             on_ui_repaint();
         }
     };
+
+    // Background startup hygiene (never blocks window/tray spawn!)
+    cleanup_stale_temp_dirs();
+    let _ = fs::remove_file(stop_flag_path(&data_dir));
+    let _ = fs::remove_file(stop_flag_path(&data_dir).with_file_name("wiresock-stop.flag.result"));
+    let _ = fs::remove_file(cmd_flag_path(&data_dir));
+    let _ = fs::remove_file(cmd_flag_path(&data_dir).with_file_name("wiresock-cmd.flag.result"));
+    if win32::is_service_running_fast(win32::TUNNEL_SERVICE_NAME) {
+        logger.info("wiresock", "Encerrando sessão anterior do serviço sob demanda…");
+        let _ = win32::stop_tunnel_service();
+    }
+    crate::wg_sanitize::prewarm_discord_dns_cache(false);
 
     let _ = self_tx.send(ControllerCmd::PingAllRoutesSilent);
 
@@ -623,9 +654,39 @@ fn worker_loop(
                     refresh_logs(&state, &logger);
                     break;
                 }
+                ControllerCmd::SystemResumed => {
+                    logger.info("app", "Windows acordou de suspensão — invalidando caches de rede/PMTU.");
+                    crate::ping::invalidate_mtu_cache();
+                    crate::wg_sanitize::invalidate_discord_dns_cache();
+                    force_safe_mtu_1280 = false;
+                    if active_handle.as_ref().is_some_and(|h| h.paused) {
+                        if let Some(h) = active_handle.take() {
+                            let _ = h.stop(&logger);
+                        }
+                        active_route_id = None;
+                        active_route_key_hash = None;
+                        active_route_key_label = None;
+                        active_route_is_shared = false;
+                        adaptive_locked_continuous = false;
+                        standby_recovery_count = 0;
+                        standby_idle_since = None;
+                        if let Ok(mut s) = state.lock() {
+                            s.status = TunnelStatus::Inactive;
+                            s.economy_hold_note = None;
+                        }
+                    }
+                    crate::wg_sanitize::prewarm_discord_dns_cache(false);
+                    last_env_check = Instant::now() - Duration::from_secs(60);
+                    refresh_logs(&state, &logger);
+                    notify(&state, &mut last_tray_sig);
+                }
                 ControllerCmd::ClearNotice => {
                     if let Ok(mut s) = state.lock() {
+                        if let Some(ref alert) = s.block_alert {
+                            dismissed_alert = Some(alert.clone());
+                        }
                         s.last_notice = None;
+                        s.block_alert = None;
                     }
                     notify(&state, &mut last_tray_sig);
                 }
@@ -641,13 +702,15 @@ fn worker_loop(
                     // Flush latest log lines from both RustCord and WireSock before building report
                     let _ = tailer.poll();
                     let _ = ws_tailer.poll();
-                    let report = {
+                    let snap_clone = {
                         let mut s = state.lock().unwrap();
                         s.telemetry = tailer.telemetry.clone();
                         s.ws_runtime_logs = ws_tailer.recent_lines.iter().cloned().collect();
                         s.logs = logger.recent();
-                        build_diagnostic_report_from_snapshot(&s)
+                        s.clone()
                     };
+                    // Build diagnostic report & touch registry/disk/clipboard OUTSIDE the state lock!
+                    let report = build_diagnostic_report_from_snapshot(&snap_clone);
                     let ok = win32::copy_text_to_clipboard(&report);
                     if ok {
                         logger.info(
@@ -698,18 +761,33 @@ fn worker_loop(
                 ControllerCmd::UpdateSettings(mut new_settings) => {
                     new_settings.hotkey_shortcut =
                         crate::hotkey::normalize_shortcut(&new_settings.hotkey_shortcut);
-                    let (prev_manual, prev_hk_enabled, prev_hk_shortcut, prev_route_id, prev_mtu, prev_ipv6, prev_gw) = {
+                    if let Some(ref manual_raw) = new_settings.manual_rustcord_path
+                        && validate_rustcord_path(manual_raw).is_none()
+                    {
+                        let msg = "Selecione exatamente o arquivo rustcord.exe.".to_string();
+                        logger.warn("config", msg.clone());
+                        if let Ok(mut s) = state.lock() {
+                            s.last_notice = Some((msg, true));
+                        }
+                        refresh_logs(&state, &logger);
+                        notify(&state, &mut last_tray_sig);
+                        continue;
+                    }
+                    let (prev_manual, prev_hk_enabled, prev_hk_shortcut, prev_route_id, prev_pref_excl, prev_ipv6, prev_gw, prev_runtime_mtu) = {
                         let s = state.lock().unwrap();
                         (
                             s.settings.manual_rustcord_path.clone(),
                             s.settings.hotkey_enabled,
                             s.settings.hotkey_shortcut.clone(),
                             s.settings.selected_route_id.clone(),
-                            s.settings.mtu,
+                            s.settings.prefer_exclusive_route,
                             s.settings.tunnel_ipv6,
                             s.settings.keep_gateway_direct,
+                            s.settings.mtu,
                         )
                     };
+                    // Preserve automatically discovered MTU — toggling unrelated settings must never reload the tunnel!
+                    new_settings.mtu = prev_runtime_mtu;
                     if let Err(e) = save_settings(&data_dir, &new_settings) {
                         logger.error("config", e);
                     }
@@ -725,12 +803,15 @@ fn worker_loop(
                         on_tray_sync();
                     }
                     let tunnel_cfg_changed = prev_route_id != new_settings.selected_route_id
-                        || prev_mtu != new_settings.mtu
+                        || prev_pref_excl != new_settings.prefer_exclusive_route
                         || prev_ipv6 != new_settings.tunnel_ipv6
                         || prev_gw != new_settings.keep_gateway_direct;
                     if tunnel_cfg_changed {
                         if active_handle.as_ref().is_some_and(|h| h.paused) {
-                            if prev_route_id != new_settings.selected_route_id {
+                            if prev_route_id != new_settings.selected_route_id
+                                || (new_settings.selected_route_id == "auto"
+                                    && prev_pref_excl != new_settings.prefer_exclusive_route)
+                            {
                                 active_route_id = None;
                             }
                         } else if active_handle.as_ref().is_some_and(|h| !h.paused) {
@@ -749,10 +830,10 @@ fn worker_loop(
                             )
                             .cloned()
                             {
-                                let force_reload = prev_mtu != new_settings.mtu
-                                    || prev_ipv6 != new_settings.tunnel_ipv6
+                                let force_reload = prev_ipv6 != new_settings.tunnel_ipv6
                                     || prev_gw != new_settings.keep_gateway_direct;
                                 if force_reload || active_route_id.as_deref() != Some(next_route.id.as_str()) {
+                                    cancel_connect.store(false, Ordering::SeqCst);
                                     if let Ok(mut s) = state.lock() {
                                         s.busy = true;
                                         s.busy_message =
@@ -790,14 +871,21 @@ fn worker_loop(
                                         },
                                     );
                                     let mut reload_ok = false;
-                                    if let (Ok(sanitized), Some(ref mut handle)) =
-                                        (sanitized_res, active_handle.as_mut())
+                                    let mut reload_cancelled =
+                                        cancel_connect.load(Ordering::Acquire);
+                                    if !reload_cancelled
+                                        && let (Ok(sanitized), Some(ref mut handle)) =
+                                            (sanitized_res, active_handle.as_mut())
                                     {
                                         let cfg_path = wiresock_config_path(&data_dir);
                                         if fs::write(&cfg_path, sanitized.as_bytes()).is_ok() {
                                             ws_tailer.reset_for_new_session();
-                                            match handle.reload_config(&logger) {
+                                            match handle.reload_config(&logger, Some(&cancel_connect))
+                                            {
                                                 Ok(_) => reload_ok = true,
+                                                Err(e) if e == crate::wiresock::CONNECT_CANCELLED_ERR => {
+                                                    reload_cancelled = true;
+                                                }
                                                 Err(e) => {
                                                     logger.warn(
                                                         "rotas",
@@ -808,7 +896,24 @@ fn worker_loop(
                                         }
                                     }
 
-                                    if reload_ok {
+                                    if reload_cancelled {
+                                        if let Some(h) = active_handle.take() {
+                                            let _ = h.stop(&logger);
+                                        }
+                                        active_route_id = None;
+                                        active_route_key_hash = None;
+                                        active_route_key_label = None;
+                                        active_route_is_shared = false;
+                                        logger.info("ativacao", "Troca de rota cancelada pelo usuário.");
+                                        if let Ok(mut s) = state.lock() {
+                                            s.busy = false;
+                                            s.busy_message = None;
+                                            s.active_elapsed_secs = None;
+                                            s.economy_countdown_secs = None;
+                                            s.status = TunnelStatus::Inactive;
+                                            s.last_notice = None;
+                                        }
+                                    } else if reload_ok {
                                         tailer.reset_stream_timers();
                                         active_route_id = Some(next_route.id.clone());
                                         active_route_key_hash = Some(next_route.key_hash.clone());
@@ -934,17 +1039,70 @@ fn worker_loop(
                 }
                 ControllerCmd::ImportConf(src) => {
                     match import_custom_conf(&data_dir, &src) {
-                        Ok(new_id) => {
-                            let routes = load_all_routes(&data_dir);
-                            logger.info("rotas", format!("Perfil .conf importado: {new_id}"));
-                            if let Ok(mut s) = state.lock() {
+                        Ok((suggested_id, dedupe_k)) => {
+                            let mut routes = load_all_routes(&data_dir);
+                            let mut selected_id = suggested_id.clone();
+                            let prev_pings: HashMap<String, (Option<u32>, bool, Option<u32>)> = {
+                                let s = state.lock().unwrap();
+                                s.routes
+                                    .iter()
+                                    .map(|r| (r.id.clone(), (r.ping_ms, r.ping_tested, r.last_loss_pct)))
+                                    .collect()
+                            };
+                            let mut new_host_to_ping: Option<String> = None;
+                            for r in &mut routes {
+                                if let Some(&(ms, tested, loss)) = prev_pings.get(&r.id) {
+                                    r.ping_ms = ms;
+                                    r.ping_tested = tested;
+                                    r.last_loss_pct = loss;
+                                }
+                                if r.id == suggested_id || route_dedupe_key(r) == dedupe_k {
+                                    selected_id = r.id.clone();
+                                    if !r.ping_tested {
+                                        new_host_to_ping = Some(r.endpoint_host.clone());
+                                    }
+                                }
+                            }
+                            logger.info("rotas", format!("Perfil .conf importado: {selected_id}"));
+                            let updated_settings = {
+                                let mut s = state.lock().unwrap();
                                 s.routes = routes;
-                                s.settings.selected_route_id = new_id;
+                                s.settings.selected_route_id = selected_id.clone();
                                 let _ = save_settings(&data_dir, &s.settings);
                                 s.last_notice = Some((
                                     "Arquivo .conf importado e selecionado com sucesso!".into(),
                                     false,
                                 ));
+                                s.settings.clone()
+                            };
+                            if let Some(host) = new_host_to_ping {
+                                let st_c = Arc::clone(&state);
+                                let cb = Arc::clone(&on_ui_repaint);
+                                let vis = Arc::clone(&window_visible);
+                                thread::spawn(move || {
+                                    win32::set_current_thread_below_normal();
+                                    let res = ping_host(&host, 2);
+                                    if let Ok(mut s) = st_c.lock() {
+                                        for r in &mut s.routes {
+                                            if r.endpoint_host.eq_ignore_ascii_case(&host) {
+                                                r.ping_ms = res.avg_ms;
+                                                r.last_loss_pct = Some(res.loss_pct);
+                                                r.ping_tested = true;
+                                            }
+                                        }
+                                    }
+                                    if vis.load(Ordering::Relaxed) {
+                                        cb();
+                                    }
+                                });
+                            }
+                            // Hot-switch immediately if tunnel is currently active
+                            if active_handle.as_ref().is_some_and(|h| !h.paused)
+                                && active_route_id.as_deref() != Some(selected_id.as_str())
+                            {
+                                let _ = self_tx.send(ControllerCmd::UpdateSettings(updated_settings));
+                            } else if active_handle.as_ref().is_some_and(|h| h.paused) {
+                                active_route_id = None;
                             }
                         }
                         Err(e) => {
@@ -958,23 +1116,70 @@ fn worker_loop(
                     notify(&state, &mut last_tray_sig);
                 }
                 ControllerCmd::RefreshEnvironment => {
-                    let manual = state.lock().unwrap().settings.manual_rustcord_path.clone();
-                    let rc = discover_rustcord(manual.as_deref());
-                    let pids = running_rustcord_pids();
+                    let is_visible = window_visible.load(Ordering::Relaxed);
+                    let (manual, had_rc, had_ws, prev_rc_path, prev_rc_pids, prev_ws, prev_ext, prev_auto, prev_status_ext) = {
+                        let s = state.lock().unwrap();
+                        (
+                            s.settings.manual_rustcord_path.clone(),
+                            s.rustcord.is_some(),
+                            s.wiresock.is_some(),
+                            s.rustcord.as_ref().map(|r| r.exe_path.clone()),
+                            s.rustcord_pids.clone(),
+                            s.wiresock.clone(),
+                            s.external_ws.clone(),
+                            s.settings.start_with_windows,
+                            matches!(s.status, TunnelStatus::ExternalActive { .. }),
+                        )
+                    };
+                    // Single Toolhelp32 snapshot for both rustcord.exe and wiresock-client.exe!
+                    let procs = win32::snapshot_processes_by_names(&["rustcord.exe", "wiresock-client.exe"]);
+                    let rc_procs: Vec<(u32, Option<PathBuf>)> = procs
+                        .iter()
+                        .filter(|(n, _, _)| n == "rustcord.exe")
+                        .map(|(_, pid, p)| (*pid, p.clone()))
+                        .collect();
+                    let ws_procs: Vec<(u32, Option<PathBuf>)> = procs
+                        .iter()
+                        .filter(|(n, _, _)| n == "wiresock-client.exe")
+                        .map(|(_, pid, p)| (*pid, p.clone()))
+                        .collect();
+                    let pids: Vec<u32> = rc_procs.iter().map(|(pid, _)| *pid).collect();
+
+                    // When hidden in tray and both apps are already known, skip disk/PE/SCM checks to protect 1%/0.1% lows!
+                    if !is_visible && had_rc && had_ws && ws_procs.is_empty() {
+                        if pids != prev_rc_pids {
+                            if let Ok(mut s) = state.lock() {
+                                s.rustcord_pids = pids;
+                            }
+                            notify(&state, &mut last_tray_sig);
+                        }
+                        last_env_check = Instant::now();
+                        continue;
+                    }
+
+                    let rc = discover_rustcord_with_procs(manual.as_deref(), &rc_procs);
                     let ws = detect_wiresock_sdk();
                     let cfg = wiresock_config_path(&data_dir);
                     let known_pid = active_handle
                         .as_ref()
                         .filter(|h| !h.paused)
                         .map(|h| h.wiresock_pid);
-                    let ext = inspect_wiresock_ownership(&cfg, known_pid);
+                    let ext = inspect_wiresock_ownership_with_procs(&cfg, known_pid, &ws_procs);
                     let allowed = format_allowed_apps(&rustcord_allowed_apps(
                         rc.as_ref().map(|r| r.exe_path.as_path()),
                     ))
                     .unwrap_or_else(|_| "rustcord.exe".into());
+                    let auto_now = autostart::is_enabled();
+
+                    let rc_path_now = rc.as_ref().map(|r| r.exe_path.clone());
+                    let mut changed = rc_path_now != prev_rc_path
+                        || pids != prev_rc_pids
+                        || ws != prev_ws
+                        || ext != prev_ext
+                        || auto_now != prev_auto;
 
                     if let Ok(mut s) = state.lock() {
-                        if s.rustcord.as_ref().map(|r| &r.exe_path) != rc.as_ref().map(|r| &r.exe_path) {
+                        if prev_rc_path != rc_path_now {
                             if let Some(ref info) = rc {
                                 logger.info(
                                     "discovery",
@@ -994,22 +1199,29 @@ fn worker_loop(
                         s.wiresock = ws;
                         s.external_ws = ext.clone();
                         s.generated_allowed_apps = allowed;
-                        s.settings.start_with_windows = autostart::is_enabled();
+                        s.settings.start_with_windows = auto_now;
 
-                        if active_handle.as_ref().is_none_or(|h| h.paused) {
+                        let is_standby = active_handle.as_ref().is_some_and(|h| h.paused);
+                        if active_handle.is_none() {
                             if ext.active && !ext.owned {
                                 let desc = ext
                                     .description
                                     .unwrap_or_else(|| "instância externa".into());
                                 s.status = TunnelStatus::ExternalActive { description: desc };
-                            } else if matches!(s.status, TunnelStatus::ExternalActive { .. }) {
+                                changed = true;
+                            } else if prev_status_ext {
                                 s.status = TunnelStatus::Inactive;
+                                changed = true;
                             }
+                        } else if is_standby && ext.active && !ext.owned {
+                            // Keep Standby intact when an external WireSock briefly appears; don't overwrite EconomyReleased with Inactive!
                         }
                     }
                     last_env_check = Instant::now();
-                    refresh_logs(&state, &logger);
-                    notify(&state, &mut last_tray_sig);
+                    if changed {
+                        refresh_logs(&state, &logger);
+                        notify(&state, &mut last_tray_sig);
+                    }
                 }
                 ControllerCmd::PingAllRoutes | ControllerCmd::PingAllRoutesSilent => {
                     let is_silent = matches!(cmd, ControllerCmd::PingAllRoutesSilent);
@@ -1017,16 +1229,30 @@ fn worker_loop(
                     if routes_snap.is_empty() || ping_result_rx.is_some() {
                         continue;
                     }
+                    // Deduplicate ICMP probes by unique endpoint host (8 routes -> 5 probes!)
+                    let mut unique_hosts: Vec<String> = Vec::new();
+                    for r in &routes_snap {
+                        if !unique_hosts
+                            .iter()
+                            .any(|h| h.eq_ignore_ascii_case(&r.endpoint_host))
+                        {
+                            unique_hosts.push(r.endpoint_host.clone());
+                        }
+                    }
                     ping_silent = is_silent;
                     let count = if is_silent { 1 } else { 2 };
                     if !is_silent {
                         logger.info(
                             "ping",
-                            format!("Testando latência ICMP nativa de {} rotas…", routes_snap.len()),
+                            format!(
+                                "Testando latência ICMP nativa de {} servidores ({} rotas)…",
+                                unique_hosts.len(),
+                                routes_snap.len()
+                            ),
                         );
                     }
                     let (ptx, prx) = mpsc::channel();
-                    ping_remaining = routes_snap.len();
+                    ping_remaining = unique_hosts.len();
                     ping_result_rx = Some(prx);
                     if !is_silent {
                         if let Ok(mut s) = state.lock() {
@@ -1036,12 +1262,12 @@ fn worker_loop(
                         notify(&state, &mut last_tray_sig);
                     }
 
-                    for (idx, r) in routes_snap.into_iter().enumerate() {
+                    for host in unique_hosts {
                         let tx_i = ptx.clone();
-                        let host = r.endpoint_host;
                         thread::spawn(move || {
+                            win32::set_current_thread_below_normal();
                             let res = ping_host(&host, count);
-                            let _ = tx_i.send((idx, res.avg_ms, res.loss_pct));
+                            let _ = tx_i.send((host, res.avg_ms, res.loss_pct));
                         });
                     }
                 }
@@ -1080,9 +1306,10 @@ fn worker_loop(
                 ControllerCmd::ToggleTunnel => {
                     if let Some(ref h) = active_handle {
                         if h.paused {
+                            let lock_cont = !matches!(tailer.telemetry.watch_phase, WatchPhase::Idle);
                             let _ = self_tx.send(ControllerCmd::ResumeFromStandby {
                                 reason: "Religando túnel…".into(),
-                                lock_continuous: true,
+                                lock_continuous: lock_cont,
                             });
                         } else {
                             let _ = self_tx.send(ControllerCmd::DeactivateTunnel {
@@ -1096,9 +1323,10 @@ fn worker_loop(
                 ControllerCmd::ActivateTunnel => {
                     if let Some(ref h) = active_handle {
                         if h.paused {
+                            let lock_cont = !matches!(tailer.telemetry.watch_phase, WatchPhase::Idle);
                             let _ = self_tx.send(ControllerCmd::ResumeFromStandby {
                                 reason: "Religando túnel…".into(),
-                                lock_continuous: true,
+                                lock_continuous: lock_cont,
                             });
                         }
                         continue;
@@ -1211,12 +1439,16 @@ fn worker_loop(
                         if let Some(ref rid) = active_route_id {
                             route_cooldowns.insert(rid.clone(), Instant::now());
                         }
-                        failover_timestamps.push(Instant::now());
+                        let now_f = Instant::now();
+                        failover_timestamps.retain(|t| {
+                            now_f.saturating_duration_since(*t) < Duration::from_secs(300)
+                        });
+                        failover_timestamps.push(now_f);
                         let reason_low = reason.to_ascii_lowercase();
                         if !force_safe_mtu_1280
                             && (failover_timestamps.len() >= 2
                                 || reason_low.contains("handshake")
-                                || reason_low.contains("travada"))
+                                || reason_low.contains("travad"))
                         {
                             force_safe_mtu_1280 = true;
                             logger.info(
@@ -1290,7 +1522,8 @@ fn worker_loop(
                         continue;
                     }
 
-                    // Active tunnel: prefer ZERO-UAC hot reload through our Rust supervisor!
+                    // Active tunnel: prefer hot reload through our Rust supervisor (no permission prompt)!
+                    cancel_connect.store(false, Ordering::SeqCst);
                     if let Ok(mut s) = state.lock() {
                         s.busy = true;
                         s.busy_message = Some(format!(
@@ -1332,14 +1565,21 @@ fn worker_loop(
                         },
                     );
                     let mut reload_ok = false;
-                    if let (Ok(sanitized), Some(ref mut handle)) = (sanitized_res, active_handle.as_mut()) {
+                    let mut reload_cancelled = cancel_connect.load(Ordering::Acquire);
+                    if !reload_cancelled
+                        && let (Ok(sanitized), Some(ref mut handle)) =
+                            (sanitized_res, active_handle.as_mut())
+                    {
                         let cfg_path = wiresock_config_path(&data_dir);
                         if fs::write(&cfg_path, sanitized.as_bytes()).is_ok() {
                             // Capture reload startup lines from byte 0
                             ws_tailer.reset_for_new_session();
-                            match handle.reload_config(&logger) {
+                            match handle.reload_config(&logger, Some(&cancel_connect)) {
                                 Ok(_) => {
                                     reload_ok = true;
+                                }
+                                Err(e) if e == crate::wiresock::CONNECT_CANCELLED_ERR => {
+                                    reload_cancelled = true;
                                 }
                                 Err(e) => {
                                     logger.warn(
@@ -1351,7 +1591,24 @@ fn worker_loop(
                         }
                     }
 
-                    if reload_ok {
+                    if reload_cancelled {
+                        if let Some(h) = active_handle.take() {
+                            let _ = h.stop(&logger);
+                        }
+                        active_route_id = None;
+                        active_route_key_hash = None;
+                        active_route_key_label = None;
+                        active_route_is_shared = false;
+                        logger.info("ativacao", "Troca de rota cancelada pelo usuário.");
+                        if let Ok(mut s) = state.lock() {
+                            s.busy = false;
+                            s.busy_message = None;
+                            s.active_elapsed_secs = None;
+                            s.economy_countdown_secs = None;
+                            s.status = TunnelStatus::Inactive;
+                            s.last_notice = None;
+                        }
+                    } else if reload_ok {
                         tailer.reset_stream_timers();
                         active_route_id = Some(next_route.id.clone());
                         active_route_key_hash = Some(next_route.key_hash.clone());
@@ -1457,7 +1714,7 @@ fn worker_loop(
                     if key_hash.is_empty() {
                         continue;
                     }
-                    let is_active_key = active_handle.is_some()
+                    let is_active_key = active_handle.as_ref().is_some_and(|h| !h.paused)
                         && active_route_key_hash
                             .as_deref()
                             .map(|h| h.eq_ignore_ascii_case(&key_hash))
@@ -1578,6 +1835,7 @@ fn worker_loop(
                     if !is_paused {
                         continue;
                     }
+                    cancel_connect.store(false, Ordering::SeqCst);
                     if let Ok(mut s) = state.lock() {
                         s.busy = true;
                         s.busy_message = Some(reason.clone());
@@ -1608,54 +1866,88 @@ fn worker_loop(
                         .cloned();
 
                     let mut resume_err = None;
-                    if let Some(ref route) = route_opt {
-                        let allowed = format_allowed_apps(&rustcord_allowed_apps(
-                            rc_opt.as_ref().map(|r| r.exe_path.as_path()),
-                        ))
-                        .unwrap_or_else(|_| "rustcord.exe".into());
-                        let dns_res = resolve_discord_disallowed_ips_detailed(
-                            settings_now.tunnel_ipv6,
-                            settings_now.keep_gateway_direct,
-                        );
-                        let effective_mtu = resolve_effective_mtu(
-                            &route.endpoint_host,
-                            force_safe_mtu_1280,
-                            None,
-                            &logger,
-                        );
-                        if let Ok(mut s) = state.lock() {
-                            s.settings.mtu = effective_mtu;
-                        }
-                        match sanitize_wireguard_config(
-                            &route.raw_config,
-                            &allowed,
-                            &SanitizeOptions {
-                                tunnel_ipv6: settings_now.tunnel_ipv6,
-                                mtu: Some(effective_mtu),
-                                keepalive: Some(10),
-                                disallowed_ips: dns_res.cidr_list,
-                            },
-                        ) {
-                            Ok(sanitized) => {
-                                let cfg_path = wiresock_config_path(&data_dir);
-                                if let Err(e) = fs::write(&cfg_path, sanitized.as_bytes()) {
-                                    resume_err = Some(format!("Falha ao gravar config: {e}"));
-                                } else {
-                                    ws_tailer.reset_for_new_session();
-                                    if let Some(ref mut handle) = active_handle {
-                                        if let Err(e) = handle.resume(&logger) {
-                                            resume_err = Some(e);
+                    let mut resume_cancelled = cancel_connect.load(Ordering::Acquire);
+                    if !resume_cancelled {
+                        if let Some(ref route) = route_opt {
+                            let allowed = format_allowed_apps(&rustcord_allowed_apps(
+                                rc_opt.as_ref().map(|r| r.exe_path.as_path()),
+                            ))
+                            .unwrap_or_else(|_| "rustcord.exe".into());
+                            let dns_res = resolve_discord_disallowed_ips_detailed(
+                                settings_now.tunnel_ipv6,
+                                settings_now.keep_gateway_direct,
+                            );
+                            let effective_mtu = resolve_effective_mtu(
+                                &route.endpoint_host,
+                                force_safe_mtu_1280,
+                                Some(&cancel_connect),
+                                &logger,
+                            );
+                            if let Ok(mut s) = state.lock() {
+                                s.settings.mtu = effective_mtu;
+                            }
+                            if cancel_connect.load(Ordering::Acquire) {
+                                resume_cancelled = true;
+                            } else {
+                                match sanitize_wireguard_config(
+                                    &route.raw_config,
+                                    &allowed,
+                                    &SanitizeOptions {
+                                        tunnel_ipv6: settings_now.tunnel_ipv6,
+                                        mtu: Some(effective_mtu),
+                                        keepalive: Some(10),
+                                        disallowed_ips: dns_res.cidr_list,
+                                    },
+                                ) {
+                                    Ok(sanitized) => {
+                                        let cfg_path = wiresock_config_path(&data_dir);
+                                        if let Err(e) = fs::write(&cfg_path, sanitized.as_bytes()) {
+                                            resume_err = Some(format!("Falha ao gravar config: {e}"));
+                                        } else {
+                                            ws_tailer.reset_for_new_session();
+                                            if let Some(ref mut handle) = active_handle
+                                                && let Err(e) =
+                                                    handle.resume(&logger, Some(&cancel_connect))
+                                            {
+                                                if e == crate::wiresock::CONNECT_CANCELLED_ERR {
+                                                    resume_cancelled = true;
+                                                } else {
+                                                    resume_err = Some(e);
+                                                }
+                                            }
                                         }
                                     }
+                                    Err(e) => resume_err = Some(e),
                                 }
                             }
-                            Err(e) => resume_err = Some(e),
+                        } else {
+                            resume_err = Some("Nenhuma rota WireGuard disponível.".into());
                         }
-                    } else {
-                        resume_err = Some("Nenhuma rota WireGuard disponível.".into());
                     }
 
-                    if let (true, Some(route)) = (resume_err.is_none(), route_opt) {
+                    if resume_cancelled {
+                        if let Some(h) = active_handle.take() {
+                            let _ = h.stop(&logger);
+                        }
+                        active_route_id = None;
+                        active_route_key_hash = None;
+                        active_route_key_label = None;
+                        active_route_is_shared = false;
+                        adaptive_locked_continuous = false;
+                        standby_recovery_count = 0;
+                        standby_idle_since = None;
+                        logger.info("ativacao", "Religamento cancelado pelo usuário.");
+                        if let Ok(mut s) = state.lock() {
+                            s.busy = false;
+                            s.busy_message = None;
+                            s.active_elapsed_secs = None;
+                            s.economy_countdown_secs = None;
+                            s.status = TunnelStatus::Inactive;
+                            s.last_notice = None;
+                        }
+                        refresh_logs(&state, &logger);
+                        notify(&state, &mut last_tray_sig);
+                    } else if let (true, Some(route)) = (resume_err.is_none(), route_opt) {
                         tailer.reset_stream_timers();
                         standby_idle_since = None;
                         if lock_continuous {
@@ -1710,6 +2002,16 @@ fn worker_loop(
                 ControllerCmd::DeactivateTunnel { economy_reason } => {
                     if economy_reason.is_none() {
                         force_safe_mtu_1280 = false;
+                        // Remember current stream so auto-activate doesn't immediately fight a manual disconnect.
+                        if tailer.telemetry.watch_phase == WatchPhase::StuckZeroKbps {
+                            auto_triggered_for_stream = Some(
+                                tailer
+                                    .telemetry
+                                    .last_stream_key
+                                    .clone()
+                                    .unwrap_or_else(|| "default".into()),
+                            );
+                        }
                     }
                     if let Some(handle) = active_handle.take() {
                         active_route_id = None;
@@ -1898,15 +2200,17 @@ fn worker_loop(
         let now = Instant::now();
         route_cooldowns.retain(|_, t| now.saturating_duration_since(*t) < Duration::from_secs(ROUTE_COOLDOWN_SECS));
 
-        // Drain ICMP ping results
+        // Drain ICMP ping results (keyed by endpoint_host so deduped pings update all sibling routes!)
         let mut need_notify = false;
         if let Some(ref prx) = ping_result_rx {
-            while let Ok((idx, avg_ms, loss_pct)) = prx.try_recv() {
+            while let Ok((host, avg_ms, loss_pct)) = prx.try_recv() {
                 if let Ok(mut s) = state.lock() {
-                    if let Some(r) = s.routes.get_mut(idx) {
-                        r.ping_ms = avg_ms;
-                        r.last_loss_pct = Some(loss_pct);
-                        r.ping_tested = true;
+                    for r in &mut s.routes {
+                        if r.endpoint_host.eq_ignore_ascii_case(&host) {
+                            r.ping_ms = avg_ms;
+                            r.last_loss_pct = Some(loss_pct);
+                            r.ping_tested = true;
+                        }
                     }
                 }
                 ping_remaining = ping_remaining.saturating_sub(1);
@@ -2025,45 +2329,56 @@ fn worker_loop(
             }
         }
 
-        // Verify WireSock / standby supervisor process is still alive (2-microsecond Win32 call!)
-        if let Some(ref handle) = active_handle {
-            if !handle.is_alive() {
-                let was_paused = handle.paused;
-                active_handle = None;
-                active_route_id = None;
-                active_route_key_hash = None;
-                active_route_key_label = None;
-                active_route_is_shared = false;
-                adaptive_locked_continuous = false;
-                standby_recovery_count = 0;
-                standby_idle_since = None;
-                if was_paused {
-                    logger.info("wiresock", "Supervisor em standby encerrou normalmente.");
-                    if let Ok(mut s) = state.lock() {
-                        s.status = TunnelStatus::Inactive;
-                        s.active_elapsed_secs = None;
-                        s.economy_countdown_secs = None;
-                        s.economy_hold_note = None;
-                    }
-                } else {
-                    logger.warn("wiresock", "O processo WireSock encerrou inesperadamente.");
-                    if let Ok(mut s) = state.lock() {
-                        s.status = TunnelStatus::Inactive;
-                        s.active_elapsed_secs = None;
-                        s.economy_countdown_secs = None;
-                        s.economy_hold_note = None;
-                        s.last_notice = Some(("O túnel WireSock foi encerrado externamente.".into(), true));
-                    }
+        // Verify WireSock / standby supervisor process is still alive (fast SCM check!)
+        if let Some(ref handle) = active_handle
+            && !handle.is_alive()
+        {
+            // Capture final crash/exit lines from wiresock-runtime.log before clearing handle!
+            let _ = ws_tailer.poll();
+            let was_paused = handle.paused;
+            active_handle = None;
+            active_route_id = None;
+            active_route_key_hash = None;
+            active_route_key_label = None;
+            active_route_is_shared = false;
+            adaptive_locked_continuous = false;
+            standby_recovery_count = 0;
+            standby_idle_since = None;
+            if was_paused {
+                logger.info("wiresock", "Supervisor em standby encerrou normalmente.");
+                if let Ok(mut s) = state.lock() {
+                    s.status = TunnelStatus::Inactive;
+                    s.active_elapsed_secs = None;
+                    s.economy_countdown_secs = None;
+                    s.economy_hold_note = None;
                 }
-                refresh_logs(&state, &logger);
-                need_notify = true;
+            } else {
+                logger.warn("wiresock", "O processo WireSock encerrou inesperadamente.");
+                if let Ok(mut s) = state.lock() {
+                    s.status = TunnelStatus::Inactive;
+                    s.active_elapsed_secs = None;
+                    s.economy_countdown_secs = None;
+                    s.economy_hold_note = None;
+                    s.last_notice = Some(("O túnel WireSock foi encerrado externamente.".into(), true));
+                }
             }
+            refresh_logs(&state, &logger);
+            need_notify = true;
         }
 
-        let (settings_now, rustcord_alive, wiresock_installed) = {
+        let (economy_mode_now, fixed_timer_secs_now, auto_failover_now, auto_activate_now, hk_enabled_now, hk_shortcut_now, rustcord_alive, wiresock_installed) = {
             let s = state.lock().unwrap();
             (
-                s.settings.clone(),
+                s.settings.economy_mode,
+                s.settings.fixed_timer_secs,
+                s.settings.auto_failover_on_instability,
+                s.settings.auto_activate_on_block,
+                s.settings.hotkey_enabled,
+                if s.settings.hotkey_enabled && tailer.telemetry.watch_phase == WatchPhase::StuckZeroKbps {
+                    s.settings.hotkey_shortcut.clone()
+                } else {
+                    String::new()
+                },
                 !s.rustcord_pids.is_empty(),
                 s.wiresock.is_some(),
             )
@@ -2085,7 +2400,7 @@ fn worker_loop(
 
                 // Adaptive economy release (keeps elevated supervisor alive in 0%-CPU standby!)
                 let effective_eco_mode = if adaptive_locked_continuous
-                    || settings_now.economy_mode == EconomyMode::Off
+                    || economy_mode_now == EconomyMode::Off
                 {
                     EconomyMode::Off
                 } else {
@@ -2096,7 +2411,7 @@ fn worker_loop(
                     elapsed,
                     effective_eco_mode,
                     5,
-                    settings_now.fixed_timer_secs,
+                    fixed_timer_secs_now,
                     &tailer.telemetry,
                 );
                 economy_trigger = econ.release_reason;
@@ -2111,7 +2426,7 @@ fn worker_loop(
                         telemetry: &tailer.telemetry,
                         wiresock_handshake_failed: ws_tailer.handshake_failed,
                         wiresock_error_detail: ws_tailer.last_error.as_deref(),
-                        auto_failover_enabled: settings_now.auto_failover_on_instability,
+                        auto_failover_enabled: auto_failover_now,
                         failover_timestamps: &failover_timestamps,
                         economy_mode: effective_eco_mode,
                     });
@@ -2139,7 +2454,7 @@ fn worker_loop(
                     handle.standby_since.unwrap_or(now),
                     standby_idle_since,
                     rustcord_alive,
-                    settings_now.economy_mode == EconomyMode::Off,
+                    economy_mode_now == EconomyMode::Off,
                     standby_recovery_count,
                     &tailer.telemetry,
                 ) {
@@ -2188,7 +2503,7 @@ fn worker_loop(
         } else if active_is_running && rustcord_alive && voice_degraded_recently {
             let pct = tailer.telemetry.voice_loss_pct;
             let conc = tailer.telemetry.voice_packets_concealed;
-            block_alert = Some(if settings_now.economy_mode == EconomyMode::Off {
+            block_alert = Some(if economy_mode_now == EconomyMode::Off {
                 format!("Voz degradada na VPN ({conc} ocultados / ~{pct}%). Desmarque 'Forçar túnel contínuo' nas Configurações ou troque de rota!")
             } else {
                 format!("Perda de pacotes na rota atual ({conc} ocultados / ~{pct}%).")
@@ -2197,15 +2512,15 @@ fn worker_loop(
             && rustcord_alive
             && tailer.telemetry.watch_phase == WatchPhase::StuckZeroKbps
         {
-            let hk_hint = if settings_now.hotkey_enabled {
-                format!(" ou pressione {}", settings_now.hotkey_shortcut)
+            let hk_hint = if hk_enabled_now && !hk_shortcut_now.is_empty() {
+                format!(" ou pressione {hk_shortcut_now}")
             } else {
                 String::new()
             };
             block_alert = Some(format!(
                 "Stream travada em 0x0 / 0fps / 0kbps (provável bloqueio da operadora). Clique no botão principal para ativar o túnel{hk_hint}."
             ));
-            if settings_now.auto_activate_on_block && wiresock_installed {
+            if auto_activate_now && wiresock_installed {
                 let sk = tailer
                     .telemetry
                     .last_stream_key
@@ -2221,6 +2536,14 @@ fn worker_loop(
             auto_triggered_for_stream = None;
         }
 
+        if block_alert.is_none() || dismissed_alert.as_deref() != block_alert.as_deref() {
+            if block_alert.is_none() {
+                dismissed_alert = None;
+            }
+        } else {
+            block_alert = None;
+        }
+
         if active_elapsed != last_pushed_elapsed
             || economy_countdown != last_pushed_countdown
             || economy_hold_note != last_pushed_hold
@@ -2234,9 +2557,16 @@ fn worker_loop(
         }
 
         if let Ok(mut s) = state.lock() {
-            s.telemetry = tailer.telemetry.clone();
-            s.ws_runtime_logs = ws_tailer.recent_lines.iter().cloned().collect();
-            s.cooldown_route_ids = route_cooldowns.keys().cloned().collect();
+            // Only clone telemetry/runtime log Vecs when new lines actually arrived!
+            if !new_events.is_empty() {
+                s.telemetry = tailer.telemetry.clone();
+            }
+            if ws_changed {
+                s.ws_runtime_logs = ws_tailer.recent_lines.iter().cloned().collect();
+            }
+            if s.cooldown_route_ids.len() != route_cooldowns.len() {
+                s.cooldown_route_ids = route_cooldowns.keys().cloned().collect();
+            }
             s.active_elapsed_secs = active_elapsed;
             s.economy_countdown_secs = economy_countdown;
             s.economy_hold_note = economy_hold_note;
@@ -2439,11 +2769,16 @@ fn activate_flow(
         cancel,
     )?;
 
-    logger.info("wiresock", "Aguardando estabilização do túnel (2s)…");
-    for _ in 0..40 {
+    // Supervisor already waits for WireGuard handshake confirmation (~150-300ms);
+    // do a brief liveness + cancel check instead of a redundant 2-second blind sleep!
+    for _ in 0..3 {
         if cancel.load(Ordering::Acquire) {
             let _ = handle.stop(logger);
             return Err(crate::wiresock::CONNECT_CANCELLED_ERR.to_string());
+        }
+        if !handle.is_alive() {
+            let _ = handle.stop(logger);
+            return Err("O processo WireSock encerrou logo após iniciar.".to_string());
         }
         thread::sleep(Duration::from_millis(50));
     }

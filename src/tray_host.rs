@@ -10,6 +10,7 @@ use global_hotkey::hotkey::HotKey;
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 use std::cell::RefCell;
 use std::process::{Child, Command};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU32};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -31,6 +32,10 @@ const WM_REAP_GUI: u32 = windows_sys::Win32::UI::WindowsAndMessaging::WM_APP + 4
 pub const WM_UPDATE_RESTART: u32 = windows_sys::Win32::UI::WindowsAndMessaging::WM_APP + 5;
 #[cfg(windows)]
 const WM_QUERYENDSESSION: u32 = 0x0011;
+#[cfg(windows)]
+const WM_POWERBROADCAST: u32 = 0x0218;
+#[cfg(windows)]
+const PBT_APMRESUMEAUTOMATIC: usize = 0x0012;
 pub const POST_UPDATE_ENV: &str = "GOLIVE_POST_UPDATE";
 
 struct TrayState {
@@ -80,7 +85,7 @@ struct HostContext {
 }
 
 thread_local! {
-    static HOST_CTX: RefCell<Option<Arc<HostContext>>> = const { RefCell::new(None) };
+    static HOST_CTX: RefCell<Option<Rc<HostContext>>> = const { RefCell::new(None) };
 }
 
 #[cfg(windows)]
@@ -235,7 +240,7 @@ pub fn run_tray_host(start_minimized: bool, post_update: bool) -> bool {
     let shared_menu_ids = Arc::new(Mutex::new(menu_ids_opt));
 
     let hotkey_state = init_global_hotkey_state(controller.clone());
-    let ctx = Arc::new(HostContext {
+    let ctx = Rc::new(HostContext {
         controller: controller.clone(),
         ipc_server,
         gui_child: Mutex::new(None),
@@ -248,7 +253,7 @@ pub fn run_tray_host(start_minimized: bool, post_update: bool) -> bool {
         restart_after_exit: AtomicBool::new(false),
         post_update_pending: AtomicBool::new(post_update),
     });
-    HOST_CTX.with(|c| *c.borrow_mut() = Some(Arc::clone(&ctx)));
+    HOST_CTX.with(|c| *c.borrow_mut() = Some(Rc::clone(&ctx)));
 
     {
         let ctrl_menu = controller.clone();
@@ -347,8 +352,8 @@ fn init_global_hotkey_state(controller: ControllerHandle) -> HotkeyState {
     GlobalHotKeyEvent::set_event_handler(Some(move |ev: GlobalHotKeyEvent| {
         let id = id_ref.load(std::sync::atomic::Ordering::SeqCst);
         if id != 0 && ev.id == id && ev.state == HotKeyState::Pressed {
-            let snap = controller.snapshot();
-            if !snap.hotkey_paused && snap.settings.hotkey_enabled {
+            let (hk_enabled, hk_paused, _) = controller.hotkey_config();
+            if !hk_paused && hk_enabled {
                 controller.send(ControllerCmd::ToggleTunnel);
             }
         }
@@ -361,10 +366,10 @@ fn init_global_hotkey_state(controller: ControllerHandle) -> HotkeyState {
     }
 }
 
-fn sync_global_hotkey(ctx: &Arc<HostContext>) {
-    let snap = ctx.controller.snapshot();
-    let desired: Option<String> = if snap.settings.hotkey_enabled && !snap.hotkey_paused {
-        Some(crate::hotkey::normalize_shortcut(&snap.settings.hotkey_shortcut))
+fn sync_global_hotkey(ctx: &Rc<HostContext>) {
+    let (hk_enabled, hk_paused, hk_shortcut) = ctx.controller.hotkey_config();
+    let desired: Option<String> = if hk_enabled && !hk_paused {
+        Some(crate::hotkey::normalize_shortcut(&hk_shortcut))
     } else {
         None
     };
@@ -446,7 +451,7 @@ fn setup_tray() -> Option<(TrayState, TrayMenuIds)> {
     ))
 }
 
-fn show_or_spawn_gui(ctx: &Arc<HostContext>) {
+fn show_or_spawn_gui(ctx: &Rc<HostContext>) {
     // Clean up exited GUI handle if any
     let mut guard = ctx.gui_child.lock().unwrap();
     if let Some(ref mut child) = *guard {
@@ -508,7 +513,7 @@ fn focus_gui_window() {
     }
 }
 
-fn sync_tray_visual(ctx: &Arc<HostContext>) {
+fn sync_tray_visual(ctx: &Rc<HostContext>) {
     let (tone, label, is_active) = ctx.controller.tray_visual_state();
     let mut guard = ctx.tray.borrow_mut();
     let Some(ref mut tray) = *guard else {
@@ -586,6 +591,16 @@ unsafe extern "system" fn host_wnd_proc(
             0
         }
         WM_QUERYENDSESSION => 1,
+        WM_POWERBROADCAST => {
+            if wparam == PBT_APMRESUMEAUTOMATIC {
+                HOST_CTX.with(|c| {
+                    if let Some(ref ctx) = *c.borrow() {
+                        ctx.controller.send(ControllerCmd::SystemResumed);
+                    }
+                });
+            }
+            1
+        }
         WM_ENDSESSION => {
             if wparam != 0 {
                 HOST_CTX.with(|c| {

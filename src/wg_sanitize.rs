@@ -1,11 +1,14 @@
 use sha2::{Digest, Sha256};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::net::{IpAddr, ToSocketAddrs};
 use std::path::Path;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 const PROTON_DEFAULT_IPV6_ADDR: &str = "2a07:b944::2:2/128";
 const DEFAULT_MTU: u16 = 1380;
 const DEFAULT_KEEPALIVE: u16 = 10;
+const DISCORD_DNS_CACHE_TTL: Duration = Duration::from_secs(10 * 60);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ParsedEndpoint {
@@ -127,7 +130,10 @@ pub fn parse_profile_name(raw: &str) -> Option<String> {
         let rest = rest.trim();
         let rest = rest.strip_prefix('-').map(str::trim).unwrap_or(rest);
         for prefix in ["Servidor:", "Server:", "Name:", "Nome:"] {
-            if rest.len() >= prefix.len() && rest[..prefix.len()].eq_ignore_ascii_case(prefix) {
+            if rest
+                .get(..prefix.len())
+                .is_some_and(|p| p.eq_ignore_ascii_case(prefix))
+            {
                 let v = rest[prefix.len()..].trim();
                 if !v.is_empty() {
                     return Some(v.to_string());
@@ -234,11 +240,11 @@ pub fn sanitize_wireguard_config(
             continue;
         }
         if trimmed.eq_ignore_ascii_case("[Peer]") {
-            if section == "interface" && !has_mtu {
-                if let Some(mtu) = opts.mtu {
-                    insert_before_trailing_blanks(&mut out_lines, format!("MTU = {mtu}"));
-                    has_mtu = true;
-                }
+            if section == "interface" && !has_mtu
+                && let Some(mtu) = opts.mtu
+            {
+                insert_before_trailing_blanks(&mut out_lines, format!("MTU = {mtu}"));
+                has_mtu = true;
             }
             section = "peer";
             out_lines.push("[Peer]".to_string());
@@ -251,12 +257,12 @@ pub fn sanitize_wireguard_config(
         }
 
         if section == "interface" {
-            if is_key_directive(&lower, "address") {
-                if let Some((_, val)) = raw_line.split_once('=') {
-                    let adjusted = adjust_address_ipv6(val.trim(), opts.tunnel_ipv6);
-                    out_lines.push(format!("Address = {adjusted}"));
-                    continue;
-                }
+            if is_key_directive(&lower, "address")
+                && let Some((_, val)) = raw_line.split_once('=')
+            {
+                let adjusted = adjust_address_ipv6(val.trim(), opts.tunnel_ipv6);
+                out_lines.push(format!("Address = {adjusted}"));
+                continue;
             }
             if is_key_directive(&lower, "mtu") {
                 has_mtu = true;
@@ -292,6 +298,25 @@ pub fn sanitize_wireguard_config(
         out_lines.push(raw_line.to_string());
     }
 
+    if !has_mtu
+        && let Some(mtu) = opts.mtu
+        && let Some(iface_idx) = out_lines
+            .iter()
+            .position(|l| l.trim().eq_ignore_ascii_case("[Interface]"))
+    {
+        let mut iface_end = out_lines
+            .iter()
+            .enumerate()
+            .skip(iface_idx + 1)
+            .find(|(_, l)| l.trim().starts_with('['))
+            .map(|(i, _)| i)
+            .unwrap_or(out_lines.len());
+        while iface_end > iface_idx + 1 && out_lines[iface_end - 1].trim().is_empty() {
+            iface_end -= 1;
+        }
+        out_lines.insert(iface_end, format!("MTU = {mtu}"));
+    }
+
     let peer_idx = out_lines
         .iter()
         .position(|l| l.trim().eq_ignore_ascii_case("[Peer]"))
@@ -316,11 +341,11 @@ pub fn sanitize_wireguard_config(
         out_lines.insert(end_idx, format!("AllowedIPs = {ips}"));
         end_idx += 1;
     }
-    if !has_keepalive {
-        if let Some(ka) = opts.keepalive {
-            out_lines.insert(end_idx, format!("PersistentKeepalive = {ka}"));
-            end_idx += 1;
-        }
+    if !has_keepalive
+        && let Some(ka) = opts.keepalive
+    {
+        out_lines.insert(end_idx, format!("PersistentKeepalive = {ka}"));
+        end_idx += 1;
     }
 
     out_lines.insert(end_idx, format!("#@ws:AllowedApps = {allowed_apps}"));
@@ -406,6 +431,29 @@ pub fn config_fingerprint(content: &str) -> String {
     d[..8].iter().map(|b| format!("{b:02x}")).collect()
 }
 
+struct CachedDiscordDns {
+    resolved_at: Instant,
+    res: DisallowedIpResolution,
+}
+
+fn discord_dns_cache() -> &'static Mutex<HashMap<bool, CachedDiscordDns>> {
+    static CACHE: OnceLock<Mutex<HashMap<bool, CachedDiscordDns>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub fn invalidate_discord_dns_cache() {
+    if let Ok(mut g) = discord_dns_cache().lock() {
+        g.clear();
+    }
+}
+
+pub fn prewarm_discord_dns_cache(include_ipv6: bool) {
+    std::thread::spawn(move || {
+        crate::win32::set_current_thread_below_normal();
+        let _ = resolve_discord_disallowed_ips_detailed(include_ipv6, true);
+    });
+}
+
 pub fn resolve_discord_disallowed_ips_detailed(
     include_ipv6: bool,
     include_gateway: bool,
@@ -417,6 +465,13 @@ pub fn resolve_discord_disallowed_ips_detailed(
             failed_hosts: Vec::new(),
         };
     }
+    if let Ok(g) = discord_dns_cache().lock()
+        && let Some(hit) = g.get(&include_ipv6)
+        && hit.resolved_at.elapsed() < DISCORD_DNS_CACHE_TTL
+    {
+        return hit.res.clone();
+    }
+
     let mut cidrs = BTreeSet::new();
     for fallback in [
         "162.159.130.234/32",
@@ -428,36 +483,43 @@ pub fn resolve_discord_disallowed_ips_detailed(
     ] {
         cidrs.insert(fallback.to_string());
     }
-    let mut resolved_count = 0usize;
-    let mut failed_hosts = Vec::new();
-    for host in [
+    let hosts = [
         "gateway.discord.gg",
         "gateway-us-east1-b.discord.gg",
         "discord.com",
         "cdn.discordapp.com",
-    ] {
-        match (host, 443).to_socket_addrs() {
-            Ok(addrs) => {
-                let mut hit = false;
-                for addr in addrs {
-                    hit = true;
-                    match addr.ip() {
-                        IpAddr::V4(v4) => {
-                            cidrs.insert(format!("{v4}/32"));
+    ];
+    let handles: Vec<_> = hosts
+        .into_iter()
+        .map(|host| {
+            std::thread::spawn(move || {
+                let mut found = Vec::new();
+                if let Ok(addrs) = (host, 443).to_socket_addrs() {
+                    for addr in addrs {
+                        match addr.ip() {
+                            IpAddr::V4(v4) => found.push(format!("{v4}/32")),
+                            IpAddr::V6(v6) if include_ipv6 => found.push(format!("{v6}/128")),
+                            IpAddr::V6(_) => {}
                         }
-                        IpAddr::V6(v6) if include_ipv6 => {
-                            cidrs.insert(format!("{v6}/128"));
-                        }
-                        IpAddr::V6(_) => {}
                     }
                 }
-                if hit {
-                    resolved_count += 1;
-                } else {
-                    failed_hosts.push(host.to_string());
+                (host, found)
+            })
+        })
+        .collect();
+
+    let mut resolved_count = 0usize;
+    let mut failed_hosts = Vec::new();
+    for h in handles {
+        if let Ok((host, found)) = h.join() {
+            if !found.is_empty() {
+                resolved_count += 1;
+                for c in found {
+                    cidrs.insert(c);
                 }
+            } else {
+                failed_hosts.push(host.to_string());
             }
-            Err(_) => failed_hosts.push(host.to_string()),
         }
     }
 
@@ -466,11 +528,23 @@ pub fn resolve_discord_disallowed_ips_detailed(
     } else {
         Some(cidrs.into_iter().collect::<Vec<_>>().join(", "))
     };
-    DisallowedIpResolution {
+    let res = DisallowedIpResolution {
         cidr_list,
         resolved_count,
         failed_hosts,
+    };
+    if resolved_count > 0
+        && let Ok(mut g) = discord_dns_cache().lock()
+    {
+        g.insert(
+            include_ipv6,
+            CachedDiscordDns {
+                resolved_at: Instant::now(),
+                res: res.clone(),
+            },
+        );
     }
+    res
 }
 
 #[cfg(test)]
@@ -578,5 +652,25 @@ AllowedApps = DiscordCanary.exe
                 port: 51820
             })
         );
+    }
+
+    #[test]
+    fn handles_utf8_comments_and_peer_before_interface() {
+        let raw = "# Conexão São Paulo\n# 🇧🇷 Brasil\n# Servidor: São Paulo #1\n[Peer]\nPublicKey = PUB=\nAllowedIPs = 0.0.0.0/0\nEndpoint = 1.2.3.4:51820\n\n[Interface]\nPrivateKey = PRIV=\nAddress = 10.2.0.2/32\n";
+        assert_eq!(parse_profile_name(raw).as_deref(), Some("São Paulo #1"));
+        let out = sanitize_wireguard_config(
+            raw,
+            "rustcord.exe",
+            &SanitizeOptions {
+                tunnel_ipv6: false,
+                mtu: Some(1360),
+                keepalive: Some(10),
+                disallowed_ips: None,
+            },
+        )
+        .unwrap();
+        let iface_pos = out.find("[Interface]").unwrap();
+        let mtu_pos = out.find("MTU = 1360").unwrap();
+        assert!(mtu_pos > iface_pos);
     }
 }

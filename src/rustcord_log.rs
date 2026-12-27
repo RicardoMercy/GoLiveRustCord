@@ -211,10 +211,12 @@ impl RustCordLogTailer {
             self.reset_session_state();
         }
 
+        let mut skip_partial_first_line = false;
         if !self.initialized {
             self.initialized = true;
             if len > INITIAL_TAIL_BYTES {
                 self.offset = len - INITIAL_TAIL_BYTES;
+                skip_partial_first_line = true;
             }
         }
 
@@ -237,6 +239,11 @@ impl RustCordLogTailer {
         self.offset += buf.len() as u64;
         let chunk = String::from_utf8_lossy(&buf);
         self.partial.push_str(&chunk);
+        if skip_partial_first_line
+            && let Some(pos) = self.partial.find('\n')
+        {
+            self.partial.drain(..=pos);
+        }
 
         let now = Instant::now();
         while let Some(pos) = self.partial.find('\n') {
@@ -633,6 +640,28 @@ impl RustCordLogTailer {
                 self.telemetry.last_event_summary =
                     "Vídeo da Go Live travado (sem quadros nos últimos 10s)".to_string();
             }
+            ParsedLogEvent::StreamEnded(ended_key) => {
+                let matches_ours = match self.telemetry.last_stream_key.as_deref() {
+                    Some(cur) => cur.eq_ignore_ascii_case(ended_key),
+                    None => !self.telemetry.is_broadcasting,
+                };
+                if matches_ours {
+                    self.telemetry.watch_phase = WatchPhase::Idle;
+                    self.telemetry.is_broadcasting = false;
+                    self.telemetry.waiting_for_peer = false;
+                    self.telemetry.watch_connected_at = None;
+                    self.telemetry.waiting_for_peer_since = None;
+                    self.telemetry.video_flowing_since = None;
+                    self.telemetry.stuck_since = None;
+                    self.telemetry.video_stalled_at = None;
+                    self.telemetry.last_fps = 0;
+                    self.telemetry.last_kbps = 0;
+                    self.telemetry.last_dropped = 0;
+                    self.telemetry.last_keyframe_requests = 0;
+                    self.telemetry.last_stream_key = None;
+                    self.telemetry.last_event_summary = "Transmissão encerrada".to_string();
+                }
+            }
             ParsedLogEvent::WatchStopped => {
                 self.telemetry.watch_phase = WatchPhase::Idle;
                 self.telemetry.is_broadcasting = false;
@@ -646,6 +675,7 @@ impl RustCordLogTailer {
                 self.telemetry.last_kbps = 0;
                 self.telemetry.last_dropped = 0;
                 self.telemetry.last_keyframe_requests = 0;
+                self.telemetry.last_stream_key = None;
                 self.telemetry.last_event_summary = "Transmissão encerrada".to_string();
             }
         }
@@ -654,10 +684,21 @@ impl RustCordLogTailer {
 
 fn is_relevant_raw_line(line: &str) -> bool {
     let lower = line.to_ascii_lowercase();
+    if lower.contains("presence sent (") {
+        return false;
+    }
     lower.contains("rustcord::golive")
         || lower.contains("rustcord::voice_call")
+        || lower.contains("rustcord::rtc_regions")
+        || lower.contains("discord::voice")
         || lower.contains("voice::health")
         || lower.contains("go live")
+        || lower.contains("watch:")
+        || lower.contains("webrtc")
+        || lower.contains("dtls")
+        || lower.contains(" ice ")
+        || lower.contains("stun")
+        || lower.contains("turn")
         || lower.contains("gateway:")
         || lower.contains("gateway disconnected")
         || lower.contains("udp ping")
@@ -728,6 +769,7 @@ pub enum ParsedLogEvent {
         waited_keyframe: u32,
     },
     GoLiveVideoStalled { detail: String },
+    StreamEnded(String),
     WatchStopped,
 }
 
@@ -799,8 +841,7 @@ pub fn parse_rustcord_log_line(line: &str) -> Option<ParsedLogEvent> {
     }
     if let Some(pos) = line.find("voice: disconnected (") {
         let rest = &line[pos + "voice: disconnected (".len()..];
-        if rest.starts_with("Some(\"") {
-            let inner = &rest["Some(\"".len()..];
+        if let Some(inner) = rest.strip_prefix("Some(\"") {
             let reason = inner
                 .split_once("\")")
                 .map(|(r, _)| r.to_string())
@@ -888,9 +929,17 @@ pub fn parse_rustcord_log_line(line: &str) -> Option<ParsedLogEvent> {
     if line.contains("watch: stopping")
         || line.contains("go live: stopping")
         || line.contains("go live: nothing was picked")
-        || (line.contains("rustcord::golive] stream ") && line.contains(" ended:"))
     {
         return Some(ParsedLogEvent::WatchStopped);
+    }
+    if let Some(pos) = line.find("rustcord::golive] stream ") {
+        let rest = &line[pos + "rustcord::golive] stream ".len()..];
+        if let Some((key, _)) = rest.split_once(" ended:") {
+            let key = key.trim();
+            if !key.is_empty() {
+                return Some(ParsedLogEvent::StreamEnded(key.to_string()));
+            }
+        }
     }
     if let Some(pos) = line.find("go live stats: ") {
         let stats = &line[pos + "go live stats: ".len()..];
@@ -1092,5 +1141,31 @@ mod tests {
         assert!(!tailer.telemetry.waiting_for_peer);
         assert_eq!(tailer.telemetry.watch_phase, WatchPhase::Flowing);
         assert!(tailer.telemetry.video_flowing_since.is_some());
+    }
+
+    #[test]
+    fn ignores_other_users_stream_ended_event() {
+        let mut tailer = RustCordLogTailer::new();
+        let now = Instant::now();
+        tailer.apply_event(&ParsedLogEvent::GoLiveRequesting("Screen".into()), now);
+        tailer.apply_event(&ParsedLogEvent::GoLiveLive, now);
+        tailer.telemetry.last_stream_key = Some("guild:1:channel:2:me".into());
+        tailer.telemetry.watch_phase = WatchPhase::Flowing;
+
+        let ev = parse_rustcord_log_line(
+            "[2001-01-01T02:01:00.000Z INFO  rustcord::golive] stream guild:1:channel:2:friend ended: closed",
+        )
+        .unwrap();
+        tailer.apply_event(&ev, now);
+        assert!(tailer.telemetry.is_broadcasting);
+        assert_eq!(tailer.telemetry.watch_phase, WatchPhase::Flowing);
+
+        let ev_own = parse_rustcord_log_line(
+            "[2001-01-01T02:02:00.000Z INFO  rustcord::golive] stream guild:1:channel:2:me ended: closed",
+        )
+        .unwrap();
+        tailer.apply_event(&ev_own, now);
+        assert!(!tailer.telemetry.is_broadcasting);
+        assert_eq!(tailer.telemetry.watch_phase, WatchPhase::Idle);
     }
 }

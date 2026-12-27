@@ -44,6 +44,9 @@ pub struct AppLogger {
 struct LoggerInner {
     entries: VecDeque<LogEntry>,
     log_path: Option<PathBuf>,
+    file: Option<fs::File>,
+    written_bytes: u64,
+    revision: u64,
 }
 
 impl AppLogger {
@@ -51,12 +54,21 @@ impl AppLogger {
         let log_dir = data_dir.join("logs");
         let _ = fs::create_dir_all(&log_dir);
         let log_path = log_dir.join("golive-rustcord.log");
+        let written_bytes = fs::metadata(&log_path).map(|m| m.len()).unwrap_or(0);
+        let file = OpenOptions::new().create(true).append(true).open(&log_path).ok();
         Self {
             inner: Arc::new(Mutex::new(LoggerInner {
                 entries: VecDeque::with_capacity(256),
                 log_path: Some(log_path),
+                file,
+                written_bytes,
+                revision: 0,
             })),
         }
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.inner.lock().map(|g| g.revision).unwrap_or(0)
     }
 
     pub fn info(&self, component: &'static str, message: impl Into<String>) {
@@ -85,16 +97,23 @@ impl AppLogger {
                 guard.entries.pop_front();
             }
             guard.entries.push_back(entry);
-            if let Some(ref path) = guard.log_path {
-                if let Ok(meta) = fs::metadata(path) {
-                    if meta.len() > MAX_FILE_BYTES {
-                        let old = path.with_extension("log.old");
-                        let _ = fs::remove_file(&old);
-                        let _ = fs::rename(path, &old);
-                    }
+            guard.revision = guard.revision.wrapping_add(1);
+            let path_opt = guard.log_path.clone();
+            if let Some(ref path) = path_opt {
+                if guard.written_bytes > MAX_FILE_BYTES {
+                    guard.file = None;
+                    let old = path.with_extension("log.old");
+                    let _ = fs::remove_file(&old);
+                    let _ = fs::rename(path, &old);
+                    guard.file = OpenOptions::new().create(true).append(true).open(path).ok();
+                    guard.written_bytes = 0;
+                } else if guard.file.is_none() {
+                    guard.file = OpenOptions::new().create(true).append(true).open(path).ok();
                 }
-                if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
-                    let _ = writeln!(file, "{line}");
+                if let Some(ref mut file) = guard.file
+                    && writeln!(file, "{line}").is_ok()
+                {
+                    guard.written_bytes = guard.written_bytes.saturating_add(line.len() as u64 + 1);
                 }
             }
         }
@@ -106,6 +125,46 @@ impl AppLogger {
             .map(|g| g.entries.iter().cloned().collect())
             .unwrap_or_default()
     }
+}
+
+/// Loads up to `max_lines` recent log lines from `logs/golive-rustcord.log` for CLI `--diagnose`.
+pub fn read_recent_entries_from_disk(data_dir: &Path, max_lines: usize) -> Vec<LogEntry> {
+    let path = data_dir.join("logs").join("golive-rustcord.log");
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return Vec::new();
+    };
+    let lines: Vec<&str> = raw.lines().filter(|l| !l.trim().is_empty()).collect();
+    let start = lines.len().saturating_sub(max_lines);
+    lines[start..]
+        .iter()
+        .map(|line| {
+            // Expected format: [YYYY-MM-DD HH:MM:SS.mmm] [level][component] message
+            let red = redact_secrets(line);
+            if let Some(rest) = red.strip_prefix('[')
+                && let Some((ts, after_ts)) = rest.split_once("] [")
+                && let Some((lvl, after_lvl)) = after_ts.split_once("][")
+                && let Some((comp, msg)) = after_lvl.split_once("] ")
+            {
+                let level_static = match lvl.to_ascii_lowercase().as_str() {
+                    "warn" => "warn",
+                    "error" => "error",
+                    _ => "info",
+                };
+                return LogEntry {
+                    timestamp: ts.to_string(),
+                    level: level_static,
+                    component: Box::leak(comp.to_string().into_boxed_str()),
+                    message: msg.to_string(),
+                };
+            }
+            LogEntry {
+                timestamp: String::new(),
+                level: "info",
+                component: "log",
+                message: red,
+            }
+        })
+        .collect()
 }
 
 /// Installs a panic hook that appends crash payload + file:line to golive-rustcord.log.
@@ -137,15 +196,14 @@ pub fn redact_secrets(input: &str) -> String {
         }
         let lower = line.to_ascii_lowercase();
         let trimmed = lower.trim_start();
-        if trimmed.starts_with("privatekey")
+        if (trimmed.starts_with("privatekey")
             || trimmed.starts_with("presharedkey")
-            || trimmed.starts_with("publickey")
+            || trimmed.starts_with("publickey"))
+            && let Some(eq) = line.find('=')
         {
-            if let Some(eq) = line.find('=') {
-                out.push_str(&line[..=eq]);
-                out.push_str(" [REDACTED]");
-                continue;
-            }
+            out.push_str(&line[..=eq]);
+            out.push_str(" [REDACTED]");
+            continue;
         }
         out.push_str(&redact_tokens_in_line(line));
     }
@@ -198,6 +256,9 @@ pub fn sanitize_path(value: &str) -> String {
     let raw = value.trim();
     if raw.is_empty() {
         return "ausente".to_string();
+    }
+    if !raw.contains('\\') && !raw.contains('/') && is_known_segment(raw) {
+        return raw.to_string();
     }
     let vars: &[(&str, &str)] = &[
         ("LOCALAPPDATA", "%LOCALAPPDATA%"),
@@ -300,5 +361,6 @@ mod tests {
         let fake_p3 = "abcdefghijklmnopqrstuvwxyz012345";
         let with_jwt_sp = format!("tok {fake_p1}.{fake_p2}.{fake_p3} end");
         assert!(redact_secrets(&with_jwt_sp).contains("[TOKEN_REDACTED]"));
+        assert_eq!(sanitize_path("rustcord.exe"), "rustcord.exe");
     }
 }

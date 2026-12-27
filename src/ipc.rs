@@ -250,6 +250,48 @@ impl UiCommand {
     }
 }
 
+const MAX_AUTH_LINE_BYTES: usize = 4 * 1024;
+const MAX_CMD_LINE_BYTES: usize = 64 * 1024;
+
+fn read_line_bounded(reader: &mut impl BufRead, buf: &mut String, max_bytes: usize) -> std::io::Result<usize> {
+    buf.clear();
+    let mut bytes = Vec::new();
+    let mut total = 0usize;
+    loop {
+        let avail = reader.fill_buf()?;
+        if avail.is_empty() {
+            break;
+        }
+        if let Some(pos) = avail.iter().position(|&b| b == b'\n') {
+            let take = pos + 1;
+            if total + take > max_bytes {
+                reader.consume(take);
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "IPC line too long",
+                ));
+            }
+            bytes.extend_from_slice(&avail[..take]);
+            reader.consume(take);
+            total += take;
+            break;
+        }
+        let chunk_len = avail.len();
+        if total + chunk_len > max_bytes {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "IPC line too long",
+            ));
+        }
+        bytes.extend_from_slice(avail);
+        reader.consume(chunk_len);
+        total += chunk_len;
+    }
+    *buf = String::from_utf8(bytes)
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "IPC invalid UTF-8"))?;
+    Ok(total)
+}
+
 #[derive(Serialize, Deserialize)]
 struct AuthMessage {
     auth: String,
@@ -323,7 +365,10 @@ impl IpcServer {
                     };
                     let mut reader = BufReader::new(read_stream);
                     let mut auth_line = String::new();
-                    if reader.read_line(&mut auth_line).unwrap_or(0) == 0 {
+                    if read_line_bounded(&mut reader, &mut auth_line, MAX_AUTH_LINE_BYTES)
+                        .unwrap_or(0)
+                        == 0
+                    {
                         return;
                     }
                     let Ok(auth) = serde_json::from_str::<AuthMessage>(auth_line.trim()) else {
@@ -355,8 +400,7 @@ impl IpcServer {
                     // Read commands until GUI disconnects
                     let mut line = String::new();
                     loop {
-                        line.clear();
-                        match reader.read_line(&mut line) {
+                        match read_line_bounded(&mut reader, &mut line, MAX_CMD_LINE_BYTES) {
                             Ok(0) | Err(_) => break,
                             Ok(_) => {
                                 let trimmed = line.trim();

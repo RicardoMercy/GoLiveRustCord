@@ -69,7 +69,7 @@ impl OrbVisualState {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum FlagKind {
     Us,
     Mx,
@@ -85,6 +85,7 @@ pub fn classify_flag(name: &str, host: &str) -> FlagKind {
         || lower.contains("usa")
         || lower.contains("new york")
         || host.starts_with("194.180.")
+        || host.starts_with("195.86.")
         || host.starts_with("149.22.")
     {
         FlagKind::Us
@@ -343,6 +344,7 @@ pub fn draw_wave_ribbons(
     for (b_idx, &(a1, a2, a3, a4, p_off, base_alpha)) in bands.iter().enumerate() {
         let count = 7usize;
         let amp_mul = 1.0 + surge_c * 0.42;
+        let mut stops = Vec::with_capacity(5);
         for i in 0..count {
             let fi = i as f32;
             let centered = fi - 3.0;
@@ -373,37 +375,29 @@ pub fn draw_wave_ribbons(
                     * (0.28 + 0.72 * edge_fade)
                     * (1.0 + surge_c * 0.28))
                     .clamp(14.0, 215.0) as u8;
-                let mut paint = Paint::default();
-                paint.anti_alias = true;
+                stops.clear();
+                stops.push(GradientStop::new(0.0, rgba_a(wr, wg, wb, (alpha as f32 * 0.22) as u8)));
+                stops.push(GradientStop::new(
+                    0.22,
+                    rgba_a(wr.saturating_add(40), wg.saturating_add(32), wb, alpha),
+                ));
+                stops.push(GradientStop::new(
+                    0.5,
+                    rgba_a(228, 218, 255, (alpha as f32 * (0.44 + surge_c * 0.22)) as u8),
+                ));
+                stops.push(GradientStop::new(
+                    0.78,
+                    rgba_a(wr.saturating_add(36), wg.saturating_add(28), wb, alpha),
+                ));
+                stops.push(GradientStop::new(1.0, rgba_a(wr, wg, wb, (alpha as f32 * 0.20) as u8)));
+                let mut paint = Paint {
+                    anti_alias: true,
+                    ..Paint::default()
+                };
                 if let Some(shader) = LinearGradient::new(
                     Point::from_xy(0.0, cy),
                     Point::from_xy(w, cy),
-                    vec![
-                        GradientStop::new(0.0, rgba_a(wr, wg, wb, (alpha as f32 * 0.22) as u8)),
-                        GradientStop::new(
-                            0.22,
-                            rgba_a(
-                                wr.saturating_add(40),
-                                wg.saturating_add(32),
-                                wb,
-                                alpha,
-                            ),
-                        ),
-                        GradientStop::new(
-                            0.5,
-                            rgba_a(228, 218, 255, (alpha as f32 * (0.44 + surge_c * 0.22)) as u8),
-                        ),
-                        GradientStop::new(
-                            0.78,
-                            rgba_a(
-                                wr.saturating_add(36),
-                                wg.saturating_add(28),
-                                wb,
-                                alpha,
-                            ),
-                        ),
-                        GradientStop::new(1.0, rgba_a(wr, wg, wb, (alpha as f32 * 0.20) as u8)),
-                    ],
+                    stops.clone(),
                     SpreadMode::Pad,
                     Transform::identity(),
                 ) {
@@ -476,7 +470,7 @@ pub fn draw_hero_orb(
         }
     }
 
-    // 1. 60 crisp radial ticks encircling the orb with traveling light shimmer
+    // 1. 60 crisp radial ticks encircling the orb (batched into 3 stroke paths instead of 60 calls!)
     let tick_count = 60;
     let inner_t = radius + (13.5 + ht * 2.0) * s;
     let outer_t = radius + (20.5 + ht * 3.2) * s;
@@ -488,60 +482,75 @@ pub fn draw_hero_orb(
     let head = (time_s * shimmer_speed) % tick_count as f32;
     let tc_f = tick_count as f32;
 
+    let mut base_minor_pb = PathBuilder::new();
+    let mut base_major_pb = PathBuilder::new();
+    let mut shimmer_pb = PathBuilder::new();
+
     for i in 0..tick_count {
         let ang = (i as f32 / tc_f) * TAU - std::f32::consts::FRAC_PI_2;
         let (sin_a, cos_a) = ang.sin_cos();
         let d_raw = (i as f32 - head + tc_f) % tc_f;
         let dist = d_raw.min((head - i as f32 + tc_f) % tc_f);
-
-        let (shimmer, is_accent) = match state {
-            OrbVisualState::Active => {
-                let wave = (1.0 - (dist / 10.0)).max(0.0);
-                (wave * wave, true)
-            }
+        let shimmer = match state {
+            OrbVisualState::Active => (1.0 - (dist / 10.0)).max(0.0).powi(2),
             OrbVisualState::Connecting | OrbVisualState::Cancelling => {
-                let wave = (1.0 - (dist / 9.0)).max(0.0);
-                (wave * wave, dist < 9.0)
+                (1.0 - (dist / 9.0)).max(0.0).powi(2)
             }
-            _ => {
-                let wave = (1.0 - (dist / 7.5)).max(0.0);
-                (wave * wave * (0.45 + 0.55 * ht), ht > 0.25 && dist < 7.5)
-            }
-        };
-
-        let base_a = if state == OrbVisualState::Active {
-            135.0
-        } else if i % 5 == 0 {
-            110.0
-        } else {
-            66.0
-        };
-        let alpha = (base_a + ht * 44.0 + shimmer * 115.0).clamp(40.0, 248.0) as u8;
-        let col = if is_accent {
-            rgba_a(
-                rr.saturating_add((30.0 + shimmer * 40.0) as u8),
-                rg.saturating_add((30.0 + shimmer * 40.0) as u8),
-                rb,
-                alpha,
-            )
-        } else {
-            rgba_a(
-                (176.0 + shimmer * 68.0).min(255.0) as u8,
-                (166.0 + shimmer * 62.0).min(255.0) as u8,
-                (224.0 + shimmer * 31.0).min(255.0) as u8,
-                alpha,
-            )
+            _ => (1.0 - (dist / 7.5)).max(0.0).powi(2) * (0.45 + 0.55 * ht),
         };
         let extra_len = shimmer * (2.6 + ht * 1.4) * s;
-        draw_line(
-            pm,
-            cx + cos_a * inner_t,
-            cy + sin_a * inner_t,
-            cx + cos_a * (outer_t + extra_len),
-            cy + sin_a * (outer_t + extra_len),
-            (1.12 + shimmer * 0.45) * s,
-            col,
-        );
+        let x0 = cx + cos_a * inner_t;
+        let y0 = cy + sin_a * inner_t;
+        let x1 = cx + cos_a * (outer_t + extra_len);
+        let y1 = cy + sin_a * (outer_t + extra_len);
+        if shimmer > 0.22 {
+            shimmer_pb.move_to(x0, y0);
+            shimmer_pb.line_to(x1, y1);
+        } else if i % 5 == 0 || state == OrbVisualState::Active {
+            base_major_pb.move_to(x0, y0);
+            base_major_pb.line_to(x1, y1);
+        } else {
+            base_minor_pb.move_to(x0, y0);
+            base_minor_pb.line_to(x1, y1);
+        }
+    }
+    let minor_a = (66.0 + ht * 44.0).clamp(40.0, 240.0) as u8;
+    let major_a = ((if state == OrbVisualState::Active { 135.0 } else { 110.0 }) + ht * 44.0)
+        .clamp(40.0, 244.0) as u8;
+    let minor_col = if state == OrbVisualState::Active {
+        rgba_a(rr.saturating_add(30), rg.saturating_add(30), rb, minor_a)
+    } else {
+        rgba_a(176, 166, 224, minor_a)
+    };
+    let major_col = if state == OrbVisualState::Active {
+        rgba_a(rr.saturating_add(36), rg.saturating_add(36), rb, major_a)
+    } else {
+        rgba_a(190, 180, 232, major_a)
+    };
+    let shim_col = rgba_a(
+        rr.saturating_add(64),
+        rg.saturating_add(60),
+        rb.saturating_add(24),
+        (195.0 + ht * 50.0).clamp(150.0, 248.0) as u8,
+    );
+    let base_stroke = Stroke {
+        width: 1.12 * s,
+        line_cap: LineCap::Round,
+        ..Stroke::default()
+    };
+    let shim_stroke = Stroke {
+        width: 1.52 * s,
+        line_cap: LineCap::Round,
+        ..Stroke::default()
+    };
+    if let Some(p) = base_minor_pb.finish() {
+        pm.stroke_path(&p, &make_paint(minor_col), &base_stroke, Transform::identity(), None);
+    }
+    if let Some(p) = base_major_pb.finish() {
+        pm.stroke_path(&p, &make_paint(major_col), &base_stroke, Transform::identity(), None);
+    }
+    if let Some(p) = shimmer_pb.finish() {
+        pm.stroke_path(&p, &make_paint(shim_col), &shim_stroke, Transform::identity(), None);
     }
 
     // 2. Soft breathing outer halo glow
@@ -748,13 +757,31 @@ pub fn draw_brand_logo(pm: &mut Pixmap, x: f32, y: f32, size: f32) {
     pm.draw_pixmap(0, 0, logo.as_ref(), &paint, transform, None);
 }
 
-/// Draws a crisp circular vector flag (`US`, `MX`, or cosmic `Globe`).
+/// Draws a crisp circular vector flag (`US`, `MX`, or cosmic `Globe`), cached per `(kind, radius_px)`.
 pub fn draw_flag_circle(pm: &mut Pixmap, cx: f32, cy: f32, r: f32, kind: FlagKind) {
-    let d = (r * 2.0).ceil() as u32 + 2;
-    let Some(mut tmp) = Pixmap::new(d.max(4), d.max(4)) else {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+
+    let d = ((r * 2.0).ceil() as u32 + 2).max(4);
+    let key = (kind, d);
+    static FLAG_CACHE: OnceLock<Mutex<HashMap<(FlagKind, u32), Pixmap>>> = OnceLock::new();
+    let cache = FLAG_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+
+    let mid = d as f32 * 0.5;
+    let ox = (cx - mid).round();
+    let oy = (cy - mid).round();
+    let ppaint = tiny_skia::PixmapPaint::default();
+
+    if let Ok(guard) = cache.lock()
+        && let Some(cached) = guard.get(&key)
+    {
+        pm.draw_pixmap(0, 0, cached.as_ref(), &ppaint, Transform::from_translate(ox, oy), None);
+        return;
+    }
+
+    let Some(mut tmp) = Pixmap::new(d, d) else {
         return;
     };
-    let mid = d as f32 * 0.5;
     let rad = r;
 
     match kind {
@@ -812,45 +839,36 @@ pub fn draw_flag_circle(pm: &mut Pixmap, cx: f32, cy: f32, r: f32, kind: FlagKin
         }
     }
 
-    // Clip into circular alpha mask on destination pixmap
-    let dst_w = pm.width() as i32;
-    let dst_h = pm.height() as i32;
-    let src_data = tmp.data();
-    let dst_data = pm.data_mut();
-    let ox = (cx - mid).round() as i32;
-    let oy = (cy - mid).round() as i32;
-
-    for sy in 0..d as i32 {
-        let dy = oy + sy;
-        if dy < 0 || dy >= dst_h {
-            continue;
-        }
-        for sx in 0..d as i32 {
-            let dx = ox + sx;
-            if dx < 0 || dx >= dst_w {
-                continue;
-            }
-            let dist = ((sx as f32 + 0.5 - mid).powi(2) + (sy as f32 + 0.5 - mid).powi(2)).sqrt();
+    // Apply circular anti-aliased alpha mask directly into premultiplied sprite cache
+    let data = tmp.data_mut();
+    for sy in 0..d {
+        let dy = sy as f32 + 0.5 - mid;
+        for sx in 0..d {
+            let dx = sx as f32 + 0.5 - mid;
+            let dist = (dx * dx + dy * dy).sqrt();
             let mask_a = (rad + 0.6 - dist).clamp(0.0, 1.0);
+            let i = ((sy * d + sx) * 4) as usize;
             if mask_a <= 0.001 {
-                continue;
+                data[i] = 0;
+                data[i + 1] = 0;
+                data[i + 2] = 0;
+                data[i + 3] = 0;
+            } else if mask_a < 0.999 {
+                data[i] = (data[i] as f32 * mask_a).round() as u8;
+                data[i + 1] = (data[i + 1] as f32 * mask_a).round() as u8;
+                data[i + 2] = (data[i + 2] as f32 * mask_a).round() as u8;
+                data[i + 3] = (data[i + 3] as f32 * mask_a).round() as u8;
             }
-            let si = ((sy as usize) * d as usize + sx as usize) * 4;
-            let di = ((dy as usize) * dst_w as usize + dx as usize) * 4;
-            let sr = src_data[si] as f32 * mask_a;
-            let sg = src_data[si + 1] as f32 * mask_a;
-            let sb = src_data[si + 2] as f32 * mask_a;
-            let sa = (src_data[si + 3] as f32 / 255.0) * mask_a;
-            let inv = 1.0 - sa;
-            dst_data[di] = (sr + dst_data[di] as f32 * inv).clamp(0.0, 255.0) as u8;
-            dst_data[di + 1] = (sg + dst_data[di + 1] as f32 * inv).clamp(0.0, 255.0) as u8;
-            dst_data[di + 2] = (sb + dst_data[di + 2] as f32 * inv).clamp(0.0, 255.0) as u8;
-            dst_data[di + 3] = 255;
         }
     }
-
-    // Subtle crisp border ring
-    stroke_circle(pm, cx, cy, r, 0.9, rgba_a(255, 255, 255, 36));
+    stroke_circle(&mut tmp, mid, mid, r, 0.9, rgba_a(255, 255, 255, 36));
+    pm.draw_pixmap(0, 0, tmp.as_ref(), &ppaint, Transform::from_translate(ox, oy), None);
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() > 24 {
+            guard.clear();
+        }
+        guard.insert(key, tmp);
+    }
 }
 
 pub fn draw_pulse_icon(pm: &mut Pixmap, cx: f32, cy: f32, size: f32, color: Color) {
@@ -1457,14 +1475,14 @@ pub fn draw_gradient_pill_btn(
 
 /// Converts tiny-skia premultiplied RGBA into Windows 32-bit BGRA top-down DIB bytes.
 pub fn blit_rgba_to_bgra(src_rgba: &[u8], dst_bgra: &mut [u8]) {
-    let len = src_rgba.len().min(dst_bgra.len()) & !3;
-    let mut i = 0;
-    while i < len {
-        dst_bgra[i] = src_rgba[i + 2];
-        dst_bgra[i + 1] = src_rgba[i + 1];
-        dst_bgra[i + 2] = src_rgba[i];
-        dst_bgra[i + 3] = 255;
-        i += 4;
+    for (dst, src) in dst_bgra
+        .chunks_exact_mut(4)
+        .zip(src_rgba.chunks_exact(4))
+    {
+        dst[0] = src[2];
+        dst[1] = src[1];
+        dst[2] = src[0];
+        dst[3] = 255;
     }
 }
 

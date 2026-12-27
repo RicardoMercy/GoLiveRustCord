@@ -55,17 +55,28 @@ pub fn validate_rustcord_path(raw: &str) -> Option<PathBuf> {
 /// 3. Known installation roots
 /// 4. Windows Registry (`App Paths`, `rustcord://` URL handler, `Uninstall`)
 pub fn discover_rustcord(manual_override: Option<&str>) -> Option<RustCordInstall> {
-    if let Some(manual) = manual_override {
-        if let Some(exe) = validate_rustcord_path(manual) {
-            return Some(RustCordInstall {
-                version: win32::read_pe_product_version(&exe),
-                exe_path: exe,
-                detected_by: "manual",
-            });
-        }
+    let running = win32::enumerate_processes_by_name("rustcord.exe");
+    discover_rustcord_with_procs(manual_override, &running)
+}
+
+pub fn discover_rustcord_with_procs(
+    manual_override: Option<&str>,
+    running_procs: &[(u32, Option<PathBuf>)],
+) -> Option<RustCordInstall> {
+    if let Some(manual) = manual_override
+        && let Some(exe) = validate_rustcord_path(manual)
+    {
+        return Some(RustCordInstall {
+            version: win32::read_pe_product_version(&exe),
+            exe_path: exe,
+            detected_by: "manual",
+        });
     }
 
-    if let Some(exe) = discover_from_running_process() {
+    if let Some(exe) = running_procs
+        .iter()
+        .find_map(|(_, p)| p.as_ref().and_then(|pp| validate_rustcord_path(&pp.to_string_lossy())))
+    {
         return Some(RustCordInstall {
             version: win32::read_pe_product_version(&exe),
             exe_path: exe,
@@ -111,17 +122,6 @@ fn known_root_candidates() -> Vec<PathBuf> {
     out
 }
 
-fn discover_from_running_process() -> Option<PathBuf> {
-    for (_, path_opt) in win32::enumerate_processes_by_name("rustcord.exe") {
-        if let Some(path) = path_opt {
-            if let Some(valid) = validate_rustcord_path(&path.to_string_lossy()) {
-                return Some(valid);
-            }
-        }
-    }
-    None
-}
-
 fn discover_from_registry() -> Option<PathBuf> {
     #[cfg(windows)]
     {
@@ -135,19 +135,18 @@ fn discover_from_registry() -> Option<PathBuf> {
         ];
         for hive in hives {
             for sub in direct_keys {
-                if let Some(raw) = win32::read_registry_sz(hive, sub, "") {
-                    if let Some(cleaned) = extract_exe_from_registry_value(&raw) {
-                        if let Some(valid) = validate_rustcord_path(&cleaned) {
-                            return Some(valid);
-                        }
-                    }
+                if let Some(raw) = win32::read_registry_sz(hive, sub, "")
+                    && let Some(cleaned) = extract_exe_from_registry_value(&raw)
+                    && let Some(valid) = validate_rustcord_path(&cleaned)
+                {
+                    return Some(valid);
                 }
             }
             for root in [
                 r"Software\Microsoft\Windows\CurrentVersion\Uninstall",
                 r"Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall",
             ] {
-                for subname in win32::enum_registry_subkeys(hive, root, 256) {
+                for subname in win32::enum_registry_subkeys(hive, root, 2048) {
                     let full = format!(r"{root}\{subname}");
                     let Some(dn) = win32::read_registry_sz(hive, &full, "DisplayName") else {
                         continue;

@@ -371,7 +371,7 @@ impl AppState {
         {
             return OrbVisualState::Cancelling;
         }
-        if s.busy && matches!(s.status, TunnelStatus::Connecting | TunnelStatus::Inactive) {
+        if matches!(s.status, TunnelStatus::Connecting) {
             return OrbVisualState::Connecting;
         }
         match s.status {
@@ -407,7 +407,10 @@ impl AppState {
             return 16;
         }
 
-        if self.hover_action.is_some() && (1.0 - self.ui_hover_t) > 0.008 {
+        if self.hover_action.is_some()
+            && self.hover_action != Some(HitAction::ToggleTunnel)
+            && (1.0 - self.ui_hover_t) > 0.008
+        {
             return 16;
         }
 
@@ -660,6 +663,13 @@ impl AppState {
                 }
             }
             HitAction::ToggleTunnel => {
+                // Ignore clicks while RestoreNetwork / InstallWireSock is running (status != Connecting).
+                if let Some(ref sn) = self.snap
+                    && sn.busy
+                    && !matches!(sn.status, TunnelStatus::Connecting)
+                {
+                    return DeferredUiEffect::None;
+                }
                 self.ripple_start = Some(Instant::now());
                 if self.orb_state() == OrbVisualState::Connecting {
                     if let Some(ref mut sn) = self.snap {
@@ -695,6 +705,7 @@ impl AppState {
             }
             HitAction::OpenRoutesDir => self.send(UiCommand::OpenRoutesDir),
             HitAction::SelectRoute(id) => {
+                self.clear_scroll_state();
                 self.mutate_settings(|cfg| cfg.selected_route_id = id);
                 self.view = View::Home;
             }
@@ -788,9 +799,6 @@ impl AppState {
         }
         let now = Utc::now();
         if updater::auto_check_due(s.settings.last_update_check_utc.as_deref(), now) {
-            let mut cfg = s.settings.clone();
-            cfg.last_update_check_utc = Some(now.to_rfc3339());
-            self.send(UiCommand::UpdateSettings(cfg));
             self.updater.start_check(true);
         }
     }
@@ -844,7 +852,7 @@ impl AppState {
             View::Settings => self.render_settings(pm, &mut dl, s),
         }
 
-        self.hits = dl.hits.clone();
+        self.hits = std::mem::take(&mut dl.hits);
         dl
     }
 
@@ -869,7 +877,7 @@ impl AppState {
         dl.text(
             99.0 * s,
             8.0 * s,
-            88.0 * s,
+            78.0 * s,
             24.0 * s,
             "RustCord",
             [204, 198, 232, 255],
@@ -896,9 +904,9 @@ impl AppState {
         let rc_running = self.snap.as_ref().is_some_and(|sn| !sn.rustcord_pids.is_empty());
         let rc_found = rc_running || self.snap.as_ref().is_none_or(|sn| sn.rustcord.is_some());
         if !rc_found {
-            let px = rw - 306.0 * s;
-            let py = 9.0 * s;
             let pw = 138.0 * s;
+            let px = rw - 161.0 * s - pw - 6.0 * s;
+            let py = 9.0 * s;
             let ph = 22.0 * s;
             let hov = self.is_hovered(&HitAction::BrowseRustCord);
             fill_round_rect(
@@ -920,11 +928,11 @@ impl AppState {
                 1.0 * s,
                 rgba_a(245, 166, 86, if hov { 220 } else { 150 }),
             );
-            fill_circle(pm, px + 11.5 * s, 20.0 * s, 3.0 * s, rgba(AMBER));
+            fill_circle(pm, px + 10.5 * s, 20.0 * s, 2.8 * s, rgba(AMBER));
             dl.text(
-                px + 18.0 * s,
+                px + 15.0 * s,
                 py,
-                pw - 24.0 * s,
+                pw - 20.0 * s,
                 ph,
                 "Localizar RustCord",
                 if hov {
@@ -932,7 +940,7 @@ impl AppState {
                 } else {
                     [255, 214, 158, 255]
                 },
-                9.2,
+                8.6,
                 600,
                 TextAlign::Center,
                 false,
@@ -1116,13 +1124,22 @@ impl AppState {
             true,
         );
 
-        // 4. Optional compact inline pill (WireSock missing OR update available)
+        // 4. Optional compact inline pill (priority: WireSock missing -> Error/Alert -> Update -> Notice)
+        let ws_busy = self.snap.as_ref().is_some_and(|sn| {
+            sn.busy && sn.busy_message.as_deref().is_some_and(|m| m.contains("WireSock"))
+        });
         let missing_ws = self.snap.as_ref().is_some_and(|sn| sn.wiresock.is_none());
+        let alert_or_err = self.snap.as_ref().and_then(|sn| {
+            sn.block_alert
+                .as_deref()
+                .map(|m| (m, true))
+                .or_else(|| sn.last_notice.as_ref().filter(|(_, e)| *e).map(|(m, _)| (m.as_str(), true)))
+        });
         if missing_ws {
             let py = 378.0 * s;
             let pw = 292.0 * s;
             let px = cx - pw * 0.5;
-            let hov_ws = self.is_hovered(&HitAction::InstallWireSock);
+            let hov_ws = !ws_busy && self.is_hovered(&HitAction::InstallWireSock);
             fill_round_rect(
                 pm,
                 px,
@@ -1138,7 +1155,11 @@ impl AppState {
                 py,
                 pw,
                 22.0 * s,
-                "WireSock não instalado  ·  Instalar",
+                if ws_busy {
+                    "Instalando WireSock SDK…"
+                } else {
+                    "WireSock não instalado  ·  Instalar"
+                },
                 [255, 186, 186, 255],
                 10.0,
                 600,
@@ -1146,7 +1167,38 @@ impl AppState {
                 false,
                 false,
             );
-            dl.hit(px, py, pw, 22.0 * s, HitAction::InstallWireSock);
+            if !ws_busy {
+                dl.hit(px, py, pw, 22.0 * s, HitAction::InstallWireSock);
+            }
+        } else if let Some((msg, _)) = alert_or_err {
+            let py = 378.0 * s;
+            let pw = (CONTENT_W - 8.0) * s;
+            let px = cx - pw * 0.5;
+            let hov_n = self.is_hovered(&HitAction::ClearNotice);
+            fill_round_rect(
+                pm,
+                px,
+                py,
+                pw,
+                22.0 * s,
+                11.0 * s,
+                rgba_a(if hov_n { 62 } else { 46 }, 28, 36, 230),
+            );
+            stroke_round_rect(pm, px, py, pw, 22.0 * s, 11.0 * s, 1.0 * s, rgba_a(239, 102, 102, 145));
+            dl.text(
+                px + 12.0 * s,
+                py,
+                pw - 24.0 * s,
+                22.0 * s,
+                msg,
+                [255, 188, 188, 255],
+                9.6,
+                500,
+                TextAlign::Center,
+                false,
+                true,
+            );
+            dl.hit(px, py, pw, 22.0 * s, HitAction::ClearNotice);
         } else if let Some(ref avail) = self.updater.available {
             let py = 378.0 * s;
             let pw = 266.0 * s;
@@ -1176,11 +1228,8 @@ impl AppState {
                 false,
             );
             dl.hit(px, py, pw, 22.0 * s, HitAction::OpenUpdates);
-        } else if let Some((msg, is_err)) = self.snap.as_ref().and_then(|sn| {
-            sn.block_alert
-                .as_ref()
-                .map(|m| (m.as_str(), true))
-                .or_else(|| sn.last_notice.as_ref().map(|(m, e)| (m.as_str(), *e)))
+        } else if let Some((msg, _)) = self.snap.as_ref().and_then(|sn| {
+            sn.last_notice.as_ref().map(|(m, e)| (m.as_str(), *e))
         }) {
             let py = 378.0 * s;
             let pw = (CONTENT_W - 8.0) * s;
@@ -1193,33 +1242,16 @@ impl AppState {
                 pw,
                 22.0 * s,
                 11.0 * s,
-                if is_err {
-                    rgba_a(if hov_n { 62 } else { 46 }, 28, 36, 230)
-                } else {
-                    rgba_a(26, if hov_n { 54 } else { 42 }, 68, 225)
-                },
+                rgba_a(26, if hov_n { 54 } else { 42 }, 68, 225),
             );
-            stroke_round_rect(
-                pm,
-                px,
-                py,
-                pw,
-                22.0 * s,
-                11.0 * s,
-                1.0 * s,
-                if is_err {
-                    rgba_a(239, 102, 102, 145)
-                } else {
-                    rgba_a(139, 115, 255, 140)
-                },
-            );
+            stroke_round_rect(pm, px, py, pw, 22.0 * s, 11.0 * s, 1.0 * s, rgba_a(139, 115, 255, 140));
             dl.text(
                 px + 12.0 * s,
                 py,
                 pw - 24.0 * s,
                 22.0 * s,
                 msg,
-                if is_err { [255, 188, 188, 255] } else { [214, 206, 252, 255] },
+                [214, 206, 252, 255],
                 9.6,
                 500,
                 TextAlign::Center,
@@ -1501,6 +1533,9 @@ impl AppState {
             TunnelStatus::Inactive => "Clique para proteger o RustCord".into(),
             TunnelStatus::Connecting => "Estabelecendo túnel WireSock…".into(),
             TunnelStatus::Active { route_name, .. } => {
+                if let Some(ref note) = sn.economy_hold_note {
+                    return note.clone();
+                }
                 let (loc, _) = friendly_route_label(route_name);
                 let mut parts = vec![loc];
                 if let Some(secs) = sn.active_elapsed_secs {
@@ -1713,7 +1748,7 @@ impl AppState {
 
         let snap_clone = self.snap.clone();
         let total_items = 1 + snap_clone.as_ref().map(|sn| sn.routes.len()).unwrap_or(0);
-        let total_h = total_items as f32 * (row_h + gap);
+        let total_h = (total_items as f32 * (row_h + gap) - gap).max(0.0);
         self.last_routes_max_scroll = (total_h - list_h).max(0.0);
         self.scroll_routes = self.scroll_routes.clamp(0.0, self.last_routes_max_scroll);
 
@@ -1928,13 +1963,13 @@ impl AppState {
             total_h,
         );
 
-        // Mask bottom footer background cleanly
+        // Mask bottom footer background cleanly while preserving the 1px outer frame border
         fill_round_rect(
             pm,
-            0.0,
+            1.5,
             list_bottom + 2.0 * s,
-            LOGICAL_W * s,
-            (LOGICAL_H * s - list_bottom).max(0.0),
+            (LOGICAL_W * s - 3.0).max(0.0),
+            (LOGICAL_H * s - list_bottom - 3.0 * s).max(0.0),
             0.0,
             rgba(BG_BASE),
         );
@@ -1987,7 +2022,7 @@ impl AppState {
             };
             let ws_col = if sn.wiresock.is_some() { [152, 238, 198, 255] } else { [255, 166, 166, 255] };
             dl.text(card_x + 14.0 * s, card_y + 39.0 * s, 270.0 * s, 20.0 * s, ws_line, ws_col, 10.6, 500, TextAlign::Left, false, true);
-            if sn.wiresock.is_none() {
+            if sn.wiresock.is_none() && !sn.busy {
                 self.render_pill_btn(pm, dl, card_x + card_w - 94.0 * s, card_y + 37.0 * s, 82.0 * s, 24.0 * s, s, "Instalar", HitAction::InstallWireSock, true);
             }
 
@@ -2023,8 +2058,13 @@ impl AppState {
         let inner_h = box_h - 14.0 * s;
         let logs_count = self.snap.as_ref().map(|sn| sn.logs.len()).unwrap_or(0);
         let total_h = logs_count as f32 * line_h;
+        let was_at_bottom = self.scroll_logs >= self.last_logs_max_scroll - 2.0 * s;
         self.last_logs_max_scroll = (total_h - inner_h).max(0.0);
-        self.scroll_logs = self.scroll_logs.clamp(0.0, self.last_logs_max_scroll);
+        if was_at_bottom {
+            self.scroll_logs = self.last_logs_max_scroll;
+        } else {
+            self.scroll_logs = self.scroll_logs.clamp(0.0, self.last_logs_max_scroll);
+        }
 
         let text_pad_r = if self.last_logs_max_scroll > 0.0 { 10.0 * s } else { 0.0 };
         if let Some(ref sn) = self.snap {
@@ -2035,9 +2075,9 @@ impl AppState {
                 if ly + line_h > box_y + box_h - 4.0 * s {
                     break;
                 }
-                let col = match line.level.as_str() {
-                    "ERROR" => [255, 130, 130, 255],
-                    "WARN" => [250, 200, 108, 255],
+                let col = match line.level.to_ascii_lowercase().as_str() {
+                    "error" => [255, 130, 130, 255],
+                    "warn" => [250, 200, 108, 255],
                     _ => [186, 182, 212, 255],
                 };
                 dl.text(
@@ -2600,8 +2640,13 @@ impl AppState {
             "Verificar atualizações"
         };
         let primary = !is_busy;
-        let btn_ht = self.hover_strength(&HitAction::UpdatePrimary);
-        let btn_prs = self.is_pressed(&HitAction::UpdatePrimary);
+        let is_applying = matches!(phase, UpdatePhase::Applying);
+        let btn_ht = if is_applying {
+            0.0
+        } else {
+            self.hover_strength(&HitAction::UpdatePrimary)
+        };
+        let btn_prs = !is_applying && self.is_pressed(&HitAction::UpdatePrimary);
         draw_gradient_pill_btn(pm, btn_x, btn_y, btn_w, btn_h, s, btn_ht, btn_prs, primary);
         dl.text(
             btn_x + 12.0 * s,
@@ -2620,7 +2665,9 @@ impl AppState {
             false,
             false,
         );
-        dl.hit(btn_x, btn_y, btn_w, btn_h, HitAction::UpdatePrimary);
+        if !is_applying {
+            dl.hit(btn_x, btn_y, btn_w, btn_h, HitAction::UpdatePrimary);
+        }
 
         // 6. Unified lower 2-row glass card (Auto-check + WireSock SDK dependency)
         let card_x = SIDE_PAD * s;
@@ -2964,11 +3011,11 @@ pub fn render_preview_bmp(out_path: &str, view_name: &str) -> Result<(), String>
                 };
                 sn.wiresock = Some(crate::wiresock::WireSockSdkInfo {
                     executable: Path::new("wiresock-client.exe").to_path_buf(),
-                    booster: Path::new("wiresock-booster.dll").to_path_buf(),
-                    exe_version: (3, 8, 2, 1),
-                    booster_version: (3, 8, 2, 1),
+                    booster: Path::new("wgbooster.dll").to_path_buf(),
+                    exe_version: (3, 10, 1, 0),
+                    booster_version: (3, 10, 1, 0),
                     driver_running: true,
-                    driver_name: Some("ndisrd".into()),
+                    driver_name: Some("ndiswgc".into()),
                 });
             }
         }
@@ -3105,11 +3152,11 @@ pub fn render_preview_bmp(out_path: &str, view_name: &str) -> Result<(), String>
             if let Some(ref mut sn) = state.snap {
                 sn.wiresock = Some(crate::wiresock::WireSockSdkInfo {
                     executable: Path::new("wiresock-client.exe").to_path_buf(),
-                    booster: Path::new("wiresock-booster.dll").to_path_buf(),
-                    exe_version: (3, 8, 2, 1),
-                    booster_version: (3, 8, 2, 1),
+                    booster: Path::new("wgbooster.dll").to_path_buf(),
+                    exe_version: (3, 10, 1, 0),
+                    booster_version: (3, 10, 1, 0),
                     driver_running: true,
-                    driver_name: Some("ndisrd".into()),
+                    driver_name: Some("ndiswgc".into()),
                 });
             }
         }
@@ -3356,9 +3403,15 @@ fn draw_texts_gdi_cached(
         SetBkMode(hdc, TRANSPARENT as i32);
     }
 
+    let mut wide_buf: Vec<u16> = Vec::with_capacity(128);
+    let mut current_font: windows_sys::Win32::Graphics::Gdi::HFONT = std::ptr::null_mut();
+    let mut saved_font: windows_sys::Win32::Graphics::Gdi::HGDIOBJ = std::ptr::null_mut();
+
     for cmd in &dl.cmds {
         let text = &dl.texts[cmd.text_idx];
-        let wide = win32::wide(text);
+        wide_buf.clear();
+        wide_buf.extend(text.encode_utf16());
+        wide_buf.push(0);
         let px_h = -((cmd.size_pt * s * 96.0 / 72.0).round() as i32);
         let font = cache.get_or_create_font(px_h, cmd.weight, cmd.mono);
         if font.is_null() {
@@ -3383,10 +3436,20 @@ fn draw_texts_gdi_cached(
             flags |= DT_END_ELLIPSIS;
         }
         unsafe {
-            let old = SelectObject(hdc, font as _);
+            if font != current_font {
+                let prev = SelectObject(hdc, font as _);
+                if saved_font.is_null() {
+                    saved_font = prev;
+                }
+                current_font = font;
+            }
             SetTextColor(hdc, colorref);
-            DrawTextW(hdc, wide.as_ptr(), -1, &mut rect, flags);
-            SelectObject(hdc, old);
+            DrawTextW(hdc, wide_buf.as_ptr(), -1, &mut rect, flags);
+        }
+    }
+    if !saved_font.is_null() {
+        unsafe {
+            SelectObject(hdc, saved_font);
         }
     }
 }
@@ -3532,8 +3595,12 @@ pub fn run_gui_process() {
     let hinst = unsafe { GetModuleHandleW(null()) };
 
     // Load embedded multi-size GoLive icon (resource ID 1 from app.rc)
-    let icon_big = unsafe { LoadImageW(hinst, 1 as *const u16, IMAGE_ICON, 48, 48, LR_DEFAULTCOLOR) };
-    let icon_sm = unsafe { LoadImageW(hinst, 1 as *const u16, IMAGE_ICON, 16, 16, LR_DEFAULTCOLOR) };
+    let icon_big = unsafe {
+        LoadImageW(hinst, std::ptr::dangling::<u16>(), IMAGE_ICON, 48, 48, LR_DEFAULTCOLOR)
+    };
+    let icon_sm = unsafe {
+        LoadImageW(hinst, std::ptr::dangling::<u16>(), IMAGE_ICON, 16, 16, LR_DEFAULTCOLOR)
+    };
 
     let dark_brush = unsafe { windows_sys::Win32::Graphics::Gdi::CreateSolidBrush(0x0011_0708) };
     let wc = WNDCLASSW {
@@ -3582,12 +3649,31 @@ pub fn run_gui_process() {
     let s = dpi as f32 / 96.0;
     let win_w = (LOGICAL_W * s).round() as i32;
     let win_h = (LOGICAL_H * s).round() as i32;
+    // Clamp spawn position inside work area so title bar is never off-screen on 1366x768 @ 125-150% DPI!
+    let mut work = windows_sys::Win32::Foundation::RECT {
+        left: 0,
+        top: 0,
+        right: screen_w,
+        bottom: screen_h,
+    };
+    unsafe {
+        let _ = SystemParametersInfoW(
+            SPI_GETWORKAREA,
+            0,
+            (&mut work as *mut windows_sys::Win32::Foundation::RECT).cast(),
+            0,
+        );
+    }
+    let work_w = (work.right - work.left).max(1);
+    let work_h = (work.bottom - work.top).max(1);
+    let pos_x = (work.left + (work_w - win_w) / 2).max(work.left);
+    let pos_y = (work.top + (work_h - win_h) / 2).max(work.top);
     unsafe {
         SetWindowPos(
             hwnd,
             null_mut(),
-            (screen_w - win_w) / 2,
-            (screen_h - win_h) / 2,
+            pos_x,
+            pos_y,
             win_w,
             win_h,
             SWP_NOZORDER | SWP_NOACTIVATE,
@@ -3688,9 +3774,18 @@ fn run_deferred_effect(effect: DeferredUiEffect) {
             ) {
                 APP_STATE.with(|slot| {
                     if let Some(ref mut state) = *slot.borrow_mut() {
+                        let path_str = path.to_string_lossy().to_string();
+                        if crate::discovery::validate_rustcord_path(&path_str).is_none() {
+                            if let Some(ref mut sn) = state.snap {
+                                sn.last_notice = Some((
+                                    "Selecione exatamente o arquivo rustcord.exe.".into(),
+                                    true,
+                                ));
+                            }
+                            return;
+                        }
                         let cfg_opt = state.snap.as_mut().map(|s| {
-                            s.settings.manual_rustcord_path =
-                                Some(path.to_string_lossy().to_string());
+                            s.settings.manual_rustcord_path = Some(path_str);
                             s.settings.clone()
                         });
                         if let Some(cfg) = cfg_opt {
@@ -4176,6 +4271,11 @@ unsafe extern "system" fn main_wnd_proc(
             0
         }
         WM_SETCURSOR => {
+            if (lparam & 0xFFFF) as u32 != HTCLIENT {
+                return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+            }
+            static CUR_ARROW: std::sync::OnceLock<isize> = std::sync::OnceLock::new();
+            static CUR_HAND: std::sync::OnceLock<isize> = std::sync::OnceLock::new();
             let over_btn = APP_STATE.with(|slot| {
                 slot.try_borrow().ok().is_some_and(|g| {
                     g.as_ref().is_some_and(|st| {
@@ -4183,9 +4283,13 @@ unsafe extern "system" fn main_wnd_proc(
                     })
                 })
             });
-            let cur = if over_btn { IDC_HAND } else { IDC_ARROW };
+            let hcur = if over_btn {
+                *CUR_HAND.get_or_init(|| unsafe { LoadCursorW(std::ptr::null_mut(), IDC_HAND) as isize })
+            } else {
+                *CUR_ARROW.get_or_init(|| unsafe { LoadCursorW(std::ptr::null_mut(), IDC_ARROW) as isize })
+            };
             unsafe {
-                SetCursor(LoadCursorW(std::ptr::null_mut(), cur));
+                SetCursor(hcur as _);
             }
             1
         }
@@ -4241,6 +4345,11 @@ unsafe extern "system" fn main_wnd_proc(
             APP_STATE.with(|slot| {
                 if let Some(ref mut state) = *slot.borrow_mut() {
                     let (upd_changed, need_restart) = state.updater.poll();
+                    if upd_changed && !state.updater.is_error && !state.updater.busy() {
+                        // Persist last_update_check_utc ONLY after a check actually succeeds!
+                        let now_rfc = Utc::now().to_rfc3339();
+                        state.mutate_settings(|c| c.last_update_check_utc = Some(now_rfc));
+                    }
                     let (dl, _tot, ph) = state.updater.progress.snapshot();
                     let sig = (dl, ph as u8);
                     if sig != state.last_updater_sig {

@@ -156,7 +156,7 @@ pub fn parse_winget_wiresock_yaml(yaml: &str) -> Option<WireSockReleaseInfo> {
     } else {
         format_version(version)
     };
-    if silent_switches.is_empty() {
+    if silent_switches.is_empty() || !is_safe_silent_switches(&silent_switches) {
         silent_switches = WIRESOCK_FALLBACK_SILENT.to_string();
     }
 
@@ -166,6 +166,21 @@ pub fn parse_winget_wiresock_yaml(yaml: &str) -> Option<WireSockReleaseInfo> {
         url,
         sha256,
         silent_switches,
+    })
+}
+
+fn is_safe_silent_switches(raw: &str) -> bool {
+    let tokens: Vec<&str> = raw.split_whitespace().collect();
+    if tokens.is_empty() || tokens.len() > 4 {
+        return false;
+    }
+    tokens.iter().all(|tok| {
+        (tok.starts_with('/') || tok.starts_with('-'))
+            && tok.len() >= 2
+            && tok.len() <= 24
+            && tok
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_'))
     })
 }
 
@@ -465,6 +480,15 @@ pub fn inspect_wiresock_ownership(
     own_config_path: &Path,
     known_own_pid: Option<u32>,
 ) -> ExternalWireSockState {
+    let procs = win32::enumerate_processes_by_name("wiresock-client.exe");
+    inspect_wiresock_ownership_with_procs(own_config_path, known_own_pid, &procs)
+}
+
+pub fn inspect_wiresock_ownership_with_procs(
+    own_config_path: &Path,
+    known_own_pid: Option<u32>,
+    ws_procs: &[(u32, Option<PathBuf>)],
+) -> ExternalWireSockState {
     let own_norm = own_config_path
         .to_string_lossy()
         .replace('/', "\\")
@@ -497,8 +521,7 @@ pub fn inspect_wiresock_ownership(
         }
     }
 
-    let procs = win32::enumerate_processes_by_name("wiresock-client.exe");
-    let unknown_pids: Vec<u32> = procs
+    let unknown_pids: Vec<u32> = ws_procs
         .iter()
         .map(|(pid, _)| *pid)
         .filter(|pid| {
@@ -512,36 +535,31 @@ pub fn inspect_wiresock_ownership(
         .collect();
 
     let own_svc_active = matches!(
-        win32::query_service_state(win32::TUNNEL_SERVICE_NAME),
-        ServiceQueryResult::Running { .. }
-    ) || matches!(
-        win32::query_service_state(win32::TUNNEL_SERVICE_NAME),
-        ServiceQueryResult::Other { state, .. } if state != 1
+        win32::query_service_status_fast(win32::TUNNEL_SERVICE_NAME),
+        ServiceQueryResult::Running { .. } | ServiceQueryResult::Other { .. }
     );
 
-    // Inspect unknown wiresock-client.exe command lines via native ntdll API (zero PowerShell!)
+    // Inspect unknown wiresock-client.exe command lines via native ntdll API FIRST even in Standby.
     if !unknown_pids.is_empty() && !any_service_active {
-        if own_svc_active {
-            own_found = true;
-        } else {
-            for pid in unknown_pids {
-                if let Some(cmd) = win32::query_process_command_line(pid) {
-                    if parse_wiresock_config_arg(&cmd).as_deref() == Some(own_norm.as_str()) {
-                        own_found = true;
-                    } else {
-                        let lower = cmd.to_ascii_lowercase();
-                        let label = if lower.contains("plugin-vpn") {
-                            "plugin Equicord/Vencord"
-                        } else if lower.contains(r"golivebypass\wiresock-discord.conf") {
-                            "GoLiveBypass GUI oficial"
-                        } else {
-                            "instância externa"
-                        };
-                        external_notes.push(format!("wiresock-client.exe PID {pid} ({label})"));
-                    }
+        for pid in unknown_pids {
+            if let Some(cmd) = win32::query_process_command_line(pid) {
+                if parse_wiresock_config_arg(&cmd).as_deref() == Some(own_norm.as_str()) {
+                    own_found = true;
                 } else {
-                    external_notes.push(format!("wiresock-client.exe PID {pid} (instância externa)"));
+                    let lower = cmd.to_ascii_lowercase();
+                    let label = if lower.contains("plugin-vpn") {
+                        "plugin Equicord/Vencord"
+                    } else if lower.contains(r"golivebypass\wiresock-discord.conf") {
+                        "GoLiveBypass GUI oficial"
+                    } else {
+                        "instância externa"
+                    };
+                    external_notes.push(format!("wiresock-client.exe PID {pid} ({label})"));
                 }
+            } else if own_svc_active {
+                own_found = true;
+            } else {
+                external_notes.push(format!("wiresock-client.exe PID {pid} (instância externa)"));
             }
         }
     }
@@ -679,6 +697,8 @@ impl WireSockLogTailer {
             }
         } else if lower.contains("failed to initialize")
             || lower.contains("driver not found")
+            || lower.contains("driver is not available")
+            || lower.contains("failed to run wiresock")
             || lower.contains("access denied")
         {
             self.handshake_failed = true;
@@ -708,36 +728,30 @@ pub struct ActiveTunnelHandle {
     pub paused: bool,
     pub standby_since: Option<Instant>,
     pub via_service: bool,
-    temp_dir: PathBuf,
 }
 
 impl ActiveTunnelHandle {
     pub fn is_supervisor_alive(&self) -> bool {
         if self.via_service {
-            return matches!(
-                win32::query_service_state(win32::TUNNEL_SERVICE_NAME),
-                ServiceQueryResult::Running { .. }
-            ) || self
-                .supervisor_pid
-                .map(win32::is_pid_running)
-                .unwrap_or(false);
+            return win32::is_service_running_fast(win32::TUNNEL_SERVICE_NAME);
         }
         self.supervisor_pid
             .map(win32::is_pid_running)
             .unwrap_or(false)
     }
 
-    /// Stops the tunnel (and supervisor) cleanly with ZERO extra UAC prompts.
+    /// Stops the tunnel (and supervisor) cleanly without prompting for permission again.
     pub fn stop(&self, logger: &AppLogger) -> Result<(), String> {
         let stop_result = self.stop_flag_path.with_file_name("wiresock-stop.flag.result");
         let _ = fs::remove_file(&stop_result);
-        if let Err(e) = fs::write(&self.stop_flag_path, b"stop") {
+        write_atomic(&self.stop_flag_path, "stop");
+        if !self.stop_flag_path.exists() {
             if self.via_service && win32::stop_tunnel_service() {
                 logger.info("wiresock", "Serviço sob demanda parado diretamente.");
                 self.cleanup_files();
                 return Ok(());
             }
-            return Err(format!("Falha ao gravar sinal de parada do supervisor: {e}"));
+            return Err("Falha ao gravar sinal de parada do supervisor.".to_string());
         }
 
         let started_wait = Instant::now();
@@ -746,7 +760,7 @@ impl ActiveTunnelHandle {
         while Instant::now() < deadline {
             if let Ok(raw) = fs::read_to_string(&stop_result) {
                 if raw.contains("\"stopped\":true") {
-                    logger.info("wiresock", "Túnel parado pelo supervisor Rust (sem novo UAC).");
+                    logger.info("wiresock", "Túnel parado pelo supervisor Rust (sem pedir permissão).");
                     self.cleanup_files();
                     return Ok(());
                 } else if !raw.trim().is_empty() {
@@ -755,17 +769,21 @@ impl ActiveTunnelHandle {
                     return Err(format!("Parada incompleta do WireSock: {raw}"));
                 }
             }
-            if self.paused && !self.is_supervisor_alive() {
-                logger.info("wiresock", "Supervisor em standby encerrado.");
+            if !self.is_supervisor_alive() {
+                if self.paused {
+                    logger.info("wiresock", "Supervisor em standby encerrado.");
+                } else {
+                    logger.info("wiresock", "Processo wiresock-client.exe encerrado.");
+                }
                 self.cleanup_files();
                 return Ok(());
             }
-            if !self.paused && !win32::is_pid_running(self.wiresock_pid) {
+            if !self.via_service && !self.paused && !win32::is_pid_running(self.wiresock_pid) {
                 logger.info("wiresock", "Processo wiresock-client.exe encerrado.");
                 self.cleanup_files();
                 return Ok(());
             }
-            if self.via_service && !svc_stop_sent && started_wait.elapsed() >= Duration::from_millis(2500) {
+            if self.via_service && !svc_stop_sent && started_wait.elapsed() >= Duration::from_millis(2000) {
                 svc_stop_sent = true;
                 if win32::stop_tunnel_service() {
                     logger.info("wiresock", "Serviço sob demanda encerrado.");
@@ -773,21 +791,20 @@ impl ActiveTunnelHandle {
                     return Ok(());
                 }
             }
-            std::thread::sleep(Duration::from_millis(120));
+            std::thread::sleep(Duration::from_millis(60));
         }
         Err("Tempo esgotado aguardando o supervisor encerrar o WireSock.".to_string())
     }
 
     /// Pauses `wiresock-client.exe` while keeping the elevated supervisor alive in 0%-CPU standby.
-    /// Allows instant zero-UAC resume if the ISP freezes the stream later in the live.
+    /// Allows instant resume without asking for permission again if the ISP freezes the stream later.
     pub fn pause(&mut self, logger: &AppLogger) -> Result<(), String> {
         if !self.is_supervisor_alive() {
             return Err("Supervisor elevado não está mais ativo.".into());
         }
         let cmd_result = self.cmd_flag_path.with_file_name("wiresock-cmd.flag.result");
         let _ = fs::remove_file(&cmd_result);
-        fs::write(&self.cmd_flag_path, b"pause")
-            .map_err(|e| format!("Falha ao enviar pausa ao supervisor: {e}"))?;
+        write_atomic(&self.cmd_flag_path, "pause");
 
         let deadline = Instant::now() + Duration::from_secs(8);
         while Instant::now() < deadline {
@@ -799,29 +816,36 @@ impl ActiveTunnelHandle {
                     self.standby_since = Some(Instant::now());
                     logger.info(
                         "wiresock",
-                        "Modo adaptativo: WireSock pausado em standby (ping direto restaurado; supervisor pronto sem novo UAC).",
+                        "Modo adaptativo: WireSock pausado em standby (ping direto restaurado; supervisor pronto sem nova permissão).",
                     );
                     return Ok(());
                 }
                 return Err(format!("Falha ao pausar túnel: {raw}"));
             }
-            std::thread::sleep(Duration::from_millis(80));
+            std::thread::sleep(Duration::from_millis(50));
         }
         Err("Tempo esgotado aguardando standby do supervisor.".to_string())
     }
 
-    /// Resumes `wiresock-client.exe` from standby using the already-elevated supervisor — ZERO UAC!
-    pub fn resume(&mut self, logger: &AppLogger) -> Result<u32, String> {
+    /// Resumes `wiresock-client.exe` from standby using the already-elevated supervisor (no prompt).
+    pub fn resume(
+        &mut self,
+        logger: &AppLogger,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<u32, String> {
         if !self.is_supervisor_alive() {
             return Err("Supervisor elevado não está mais ativo.".into());
         }
         let cmd_result = self.cmd_flag_path.with_file_name("wiresock-cmd.flag.result");
         let _ = fs::remove_file(&cmd_result);
-        fs::write(&self.cmd_flag_path, b"resume")
-            .map_err(|e| format!("Falha ao enviar resume ao supervisor: {e}"))?;
+        write_atomic(&self.cmd_flag_path, "resume");
 
         let deadline = Instant::now() + Duration::from_secs(10);
         while Instant::now() < deadline {
+            if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire)) {
+                write_atomic(&self.stop_flag_path, "stop");
+                return Err(CONNECT_CANCELLED_ERR.to_string());
+            }
             if let Ok(raw) = fs::read_to_string(&cmd_result) {
                 let _ = fs::remove_file(&cmd_result);
                 if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
@@ -834,7 +858,7 @@ impl ActiveTunnelHandle {
                             self.standby_since = None;
                             logger.info(
                                 "wiresock",
-                                format!("Túnel religado pelo supervisor em standby SEM novo UAC (PID={new_pid})."),
+                                format!("Túnel religado pelo supervisor em standby sem nova permissão (PID={new_pid})."),
                             );
                             return Ok(new_pid);
                         }
@@ -846,23 +870,30 @@ impl ActiveTunnelHandle {
                     return Err(err.to_string());
                 }
             }
-            std::thread::sleep(Duration::from_millis(90));
+            std::thread::sleep(Duration::from_millis(50));
         }
-        Err("Tempo esgotado aguardando religamento sem UAC.".to_string())
+        Err("Tempo esgotado aguardando religamento sem nova permissão.".to_string())
     }
 
-    /// Hot-reloads the WireSock config through the already-elevated supervisor — ZERO UAC!
-    pub fn reload_config(&mut self, logger: &AppLogger) -> Result<u32, String> {
+    /// Hot-reloads the WireSock config through the already-elevated supervisor (no prompt).
+    pub fn reload_config(
+        &mut self,
+        logger: &AppLogger,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<u32, String> {
         if !self.is_supervisor_alive() {
             return Err("Supervisor elevado não está mais ativo.".into());
         }
         let cmd_result = self.cmd_flag_path.with_file_name("wiresock-cmd.flag.result");
         let _ = fs::remove_file(&cmd_result);
-        fs::write(&self.cmd_flag_path, b"reload")
-            .map_err(|e| format!("Falha ao enviar reload ao supervisor: {e}"))?;
+        write_atomic(&self.cmd_flag_path, "reload");
 
         let deadline = Instant::now() + Duration::from_secs(10);
         while Instant::now() < deadline {
+            if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire)) {
+                write_atomic(&self.stop_flag_path, "stop");
+                return Err(CONNECT_CANCELLED_ERR.to_string());
+            }
             if let Ok(raw) = fs::read_to_string(&cmd_result) {
                 let _ = fs::remove_file(&cmd_result);
                 if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
@@ -875,7 +906,7 @@ impl ActiveTunnelHandle {
                             self.started_at = Instant::now();
                             logger.info(
                                 "wiresock",
-                                format!("Rota recarregada pelo supervisor Rust SEM novo UAC (PID={new_pid})."),
+                                format!("Rota recarregada pelo supervisor Rust sem nova permissão (PID={new_pid})."),
                             );
                             return Ok(new_pid);
                         }
@@ -887,13 +918,16 @@ impl ActiveTunnelHandle {
                     return Err(err.to_string());
                 }
             }
-            std::thread::sleep(Duration::from_millis(100));
+            std::thread::sleep(Duration::from_millis(50));
         }
-        Err("Tempo esgotado aguardando reload sem UAC.".to_string())
+        Err("Tempo esgotado aguardando recarregamento sem nova permissão.".to_string())
     }
 
     pub fn is_alive(&self) -> bool {
-        if self.paused {
+        if self.via_service {
+            // Avoids ERROR_ACCESS_DENIED -> CreateToolhelp32Snapshot kernel lock every 500ms!
+            win32::is_service_running_fast(win32::TUNNEL_SERVICE_NAME)
+        } else if self.paused {
             self.is_supervisor_alive()
         } else {
             win32::is_pid_running(self.wiresock_pid)
@@ -905,7 +939,22 @@ impl ActiveTunnelHandle {
         let _ = fs::remove_file(self.stop_flag_path.with_file_name("wiresock-stop.flag.result"));
         let _ = fs::remove_file(&self.cmd_flag_path);
         let _ = fs::remove_file(self.cmd_flag_path.with_file_name("wiresock-cmd.flag.result"));
-        let _ = fs::remove_dir_all(&self.temp_dir);
+    }
+}
+
+/// Sweeps any leaked `%TEMP%\golive-rustcord-*` activation directories from earlier runs.
+pub fn cleanup_stale_temp_dirs() {
+    let temp = std::env::temp_dir();
+    if let Ok(entries) = fs::read_dir(temp) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            if name.starts_with("golive-rustcord-")
+                && name != "golive-rustcord-ws-setup"
+                && entry.path().is_dir()
+            {
+                let _ = fs::remove_dir_all(entry.path());
+            }
+        }
     }
 }
 
@@ -1044,7 +1093,7 @@ pub fn start_wiresock_supervised(
     let deadline = Instant::now() + Duration::from_secs(30);
     let payload = loop {
         if cancel.load(std::sync::atomic::Ordering::Acquire) {
-            let _ = fs::write(stop_flag, b"stop");
+            write_atomic(stop_flag, "stop");
             if started_via_service {
                 let _ = win32::stop_tunnel_service();
             }
@@ -1054,17 +1103,18 @@ pub fn start_wiresock_supervised(
             let _ = fs::remove_dir_all(&temp_dir);
             return Err(CONNECT_CANCELLED_ERR.to_string());
         }
-        if let Ok(txt) = fs::read_to_string(&result_path) {
-            if txt.contains('\n') && !txt.trim().is_empty() {
-                break txt;
-            }
+        if let Ok(txt) = fs::read_to_string(&result_path)
+            && txt.contains('\n')
+            && !txt.trim().is_empty()
+        {
+            break txt;
         }
-        if let Some(h) = sup_proc_handle {
-            if win32::is_handle_signaled(h) {
-                win32::close_handle(h);
-                let _ = fs::remove_dir_all(&temp_dir);
-                return Err("Supervisor encerrou antes de gravar o resultado.".into());
-            }
+        if let Some(h) = sup_proc_handle
+            && win32::is_handle_signaled(h)
+        {
+            win32::close_handle(h);
+            let _ = fs::remove_dir_all(&temp_dir);
+            return Err("Supervisor encerrou antes de gravar o resultado.".into());
         }
         if Instant::now() >= deadline {
             if let Some(h) = sup_proc_handle {
@@ -1079,10 +1129,11 @@ pub fn start_wiresock_supervised(
     if let Some(h) = sup_proc_handle {
         win32::close_handle(h);
     }
+    // `temp_dir` is only needed while reading `activate-result.txt` — clean immediately so it never leaks!
+    let _ = fs::remove_dir_all(&temp_dir);
 
     let (code_str, detail) = payload.split_once('\n').unwrap_or((payload.trim(), ""));
     if code_str.trim() != "0" {
-        let _ = fs::remove_dir_all(&temp_dir);
         return Err(classify_activation_error(detail.trim()));
     }
 
@@ -1107,7 +1158,6 @@ pub fn start_wiresock_supervised(
         paused: false,
         standby_since: None,
         via_service: started_via_service,
-        temp_dir,
     })
 }
 
@@ -1117,7 +1167,7 @@ fn get_arg_value(args: &[String], flag: &str) -> Option<String> {
 }
 
 fn write_atomic(path: &Path, content: &str) {
-    let tmp = path.with_extension("tmp");
+    let tmp = PathBuf::from(format!("{}.tmp.{}", path.display(), std::process::id()));
     if fs::write(&tmp, content.as_bytes()).is_ok() {
         if fs::rename(&tmp, path).is_err() {
             let _ = fs::write(path, content.as_bytes());
@@ -1214,15 +1264,39 @@ fn strip_extended_prefix(path: &Path) -> String {
         .to_ascii_lowercase()
 }
 
+fn has_parent_dir_component(path: &Path) -> bool {
+    path.components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+}
+
 fn is_forbidden_system_dir(path: &Path) -> bool {
     let norm = strip_extended_prefix(path);
-    for bad in [
-        r"c:\windows\",
-        r"c:\program files\",
-        r"c:\program files (x86)\",
-        r"c:\programdata\",
+    let mut bad_roots: Vec<String> = vec![
+        r"c:\windows\".to_string(),
+        r"c:\program files\".to_string(),
+        r"c:\program files (x86)\".to_string(),
+        r"c:\programdata\".to_string(),
+    ];
+    for var in [
+        "SystemRoot",
+        "windir",
+        "ProgramFiles",
+        "ProgramFiles(x86)",
+        "ProgramW6432",
+        "ProgramData",
     ] {
-        if norm.starts_with(bad) || norm == bad.trim_end_matches('\\') {
+        if let Ok(v) = std::env::var(var) {
+            let mut b = v.replace('/', "\\").to_ascii_lowercase();
+            while b.ends_with('\\') {
+                b.pop();
+            }
+            if !b.is_empty() {
+                bad_roots.push(format!("{b}\\"));
+            }
+        }
+    }
+    for bad in bad_roots {
+        if norm.starts_with(&bad) || norm == bad.trim_end_matches('\\') {
             return true;
         }
     }
@@ -1230,6 +1304,9 @@ fn is_forbidden_system_dir(path: &Path) -> bool {
 }
 
 fn is_allowed_wiresock_exe(ws_exe: &Path) -> bool {
+    if has_parent_dir_component(ws_exe) || win32::has_reparse_point_in_ancestors(ws_exe) {
+        return false;
+    }
     let fname = ws_exe
         .file_name()
         .and_then(|n| n.to_str())
@@ -1256,6 +1333,36 @@ fn is_allowed_wiresock_exe(ws_exe: &Path) -> bool {
     allowed_roots.iter().any(|r| norm.starts_with(r))
 }
 
+fn is_valid_caller_golive(gui_pid: u32) -> bool {
+    if gui_pid == 0 {
+        return false;
+    }
+    win32::query_process_image_path(gui_pid)
+        .as_ref()
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("GoLiveRustCord.exe"))
+}
+
+fn is_safe_activate_result_path(result_path: &Path) -> bool {
+    if has_parent_dir_component(result_path)
+        || is_forbidden_system_dir(result_path)
+        || win32::has_reparse_point_in_ancestors(result_path)
+    {
+        return false;
+    }
+    let fname_ok = result_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("activate-result.txt"));
+    let parent_ok = result_path
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.to_ascii_lowercase().starts_with("golive-rustcord-"));
+    fname_ok && parent_ok
+}
+
 /// Validates arguments passed to the privileged on-demand Windows Service.
 pub fn validate_service_paths(
     ws_exe: &Path,
@@ -1263,11 +1370,14 @@ pub fn validate_service_paths(
     check_paths: &[&Path],
     gui_pid: u32,
 ) -> Result<(), String> {
-    if win32::is_reparse_point(ws_exe) || !is_allowed_wiresock_exe(ws_exe) {
+    if !is_allowed_wiresock_exe(ws_exe) {
         return Err("Executável WireSock inválido ou fora de Program Files.".into());
     }
     for p in check_paths {
-        if win32::is_reparse_point(p) {
+        if has_parent_dir_component(p) {
+            return Err(format!("Caminho com traversal (..) recusado: {}", p.display()));
+        }
+        if win32::has_reparse_point_in_ancestors(p) {
             return Err(format!("Caminho symlink/reparse recusado: {}", p.display()));
         }
         if is_forbidden_system_dir(p) {
@@ -1284,25 +1394,47 @@ pub fn validate_service_paths(
         }
         validate_supervisor_config(cfg)?;
     }
-    if gui_pid != 0 {
-        let caller = win32::query_process_image_path(gui_pid);
-        let ok = caller
-            .as_ref()
-            .and_then(|p| p.file_name())
-            .and_then(|n| n.to_str())
-            .is_some_and(|n| n.eq_ignore_ascii_case("GoLiveRustCord.exe"));
-        if !ok {
-            return Err("Processo solicitante não é o GoLiveRustCord.exe.".into());
-        }
+    if gui_pid != 0 && !is_valid_caller_golive(gui_pid) {
+        return Err("Processo solicitante não é o GoLiveRustCord.exe.".into());
     }
     Ok(())
 }
 
 fn validate_restore_result_path(result_path: &Path) -> Result<(), String> {
-    if win32::is_reparse_point(result_path) || is_forbidden_system_dir(result_path) {
+    if has_parent_dir_component(result_path)
+        || win32::has_reparse_point_in_ancestors(result_path)
+        || is_forbidden_system_dir(result_path)
+    {
         return Err("Caminho de resultado inválido para restauração.".into());
     }
+    let fname_ok = result_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| {
+            let l = n.to_ascii_lowercase();
+            l.starts_with("golive-rustcord-restore-") && l.ends_with(".json")
+        });
+    if !fname_ok {
+        return Err("Nome de arquivo inválido para resultado de restauração.".into());
+    }
     Ok(())
+}
+
+fn log_slice_has_handshake(log_path: &Path, start_offset: u64) -> bool {
+    let Ok(mut f) = fs::File::open(log_path) else {
+        return false;
+    };
+    let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+    if len <= start_offset {
+        return false;
+    }
+    let _ = f.seek(SeekFrom::Start(start_offset));
+    let mut buf = Vec::new();
+    if f.read_to_end(&mut buf).is_err() {
+        return false;
+    }
+    let txt = String::from_utf8_lossy(&buf).to_ascii_lowercase();
+    txt.contains("handshake response received") || txt.contains("handshake completed")
 }
 
 fn run_supervisor_inner(
@@ -1347,12 +1479,19 @@ fn run_supervisor_inner(
         return;
     }
 
+    // Honor a cancel request that arrived while the service/elevation was still starting!
+    if stop_flag.exists()
+        || ext_stop.is_some_and(|f| f.load(std::sync::atomic::Ordering::Acquire))
+    {
+        return;
+    }
+
     stop_own_wiresock_orphans(&cfg_path);
-    let _ = fs::remove_file(&stop_flag);
     let _ = fs::remove_file(&stop_result);
     let _ = fs::remove_file(&cmd_flag);
     let _ = fs::remove_file(&cmd_result);
 
+    let log_start_offset = fs::metadata(&runtime_log).map(|m| m.len()).unwrap_or(0);
     let mut child: Option<Child> = Some(match spawn_wiresock_child(&ws_exe, &cfg_path, &runtime_log) {
         Ok(c) => c,
         Err(e) => {
@@ -1361,23 +1500,46 @@ fn run_supervisor_inner(
         }
     });
 
-    // Wait 2000ms verifying process stays up
+    // Verify startup: return early as soon as WireGuard handshake succeeds (~150-300ms),
+    // aborting immediately if stop_flag / ext_stop arrives!
     let start_check = Instant::now();
+    let mut aborted_during_start = false;
     while start_check.elapsed() < Duration::from_millis(2000) {
-        if let Some(ref mut c) = child {
-            if let Ok(Some(status)) = c.try_wait() {
-                let tail = read_log_tail(&runtime_log, 600);
-                write_atomic(
-                    &result_path,
-                    &format!(
-                        "1\nDIRECT_EXITED: codigo={} log={tail}",
-                        status.code().unwrap_or(-1)
-                    ),
-                );
-                return;
-            }
+        if stop_flag.exists()
+            || ext_stop.is_some_and(|f| f.load(std::sync::atomic::Ordering::Acquire))
+        {
+            aborted_during_start = true;
+            break;
         }
-        std::thread::sleep(Duration::from_millis(100));
+        if let Some(ref mut c) = child
+            && let Ok(Some(status)) = c.try_wait()
+        {
+            let tail = read_log_tail(&runtime_log, 600);
+            write_atomic(
+                &result_path,
+                &format!(
+                    "1\nDIRECT_EXITED: codigo={} log={tail}",
+                    status.code().unwrap_or(-1)
+                ),
+            );
+            return;
+        }
+        if start_check.elapsed() >= Duration::from_millis(120)
+            && log_slice_has_handshake(&runtime_log, log_start_offset)
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    if aborted_during_start {
+        if let Some(mut c) = child.take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+        stop_own_wiresock_orphans(&cfg_path);
+        let _ = win32::flush_dns_cache();
+        return;
     }
 
     let ws_pid = child.as_ref().map(|c| c.id()).unwrap_or(0);
@@ -1388,16 +1550,26 @@ fn run_supervisor_inner(
     );
 
     let gui_handle = win32::open_process_wait_handle(gui_pid);
+    let dir_watch = stop_flag.parent().and_then(win32::watch_dir_changes);
     let mut tunnel_gone = false;
 
     loop {
-        if let Some(h) = gui_handle {
-            let _ = win32::wait_any_handle(&[h], 250);
+        if let Some(dw) = dir_watch {
+            let handles = [gui_handle.unwrap_or(0), dw];
+            let _ = win32::wait_any_handle(&handles, 3000);
+            let _ = win32::reset_dir_watch(dw);
+            if let Some(h) = gui_handle
+                && win32::is_handle_signaled(h)
+            {
+                break;
+            }
+        } else if let Some(h) = gui_handle {
+            let _ = win32::wait_any_handle(&[h], 500);
             if win32::is_handle_signaled(h) {
                 break;
             }
         } else {
-            std::thread::sleep(Duration::from_millis(250));
+            std::thread::sleep(Duration::from_millis(500));
             if gui_pid != 0 && !win32::is_pid_running(gui_pid) {
                 break;
             }
@@ -1437,20 +1609,39 @@ fn run_supervisor_inner(
                     let _ = c.kill();
                     let _ = c.wait();
                     let _ = win32::flush_dns_cache();
-                    std::thread::sleep(Duration::from_millis(200));
+                    std::thread::sleep(Duration::from_millis(120));
                 }
+                stop_own_wiresock_orphans(&cfg_path);
+                let reload_log_off = fs::metadata(&runtime_log).map(|m| m.len()).unwrap_or(0);
                 match spawn_wiresock_child(&ws_exe, &cfg_path, &runtime_log) {
                     Ok(mut new_child) => {
                         let check = Instant::now();
                         let mut died = None;
+                        let mut stopped_mid_reload = false;
                         while check.elapsed() < Duration::from_millis(1500) {
+                            if stop_flag.exists()
+                                || ext_stop
+                                    .is_some_and(|f| f.load(std::sync::atomic::Ordering::Acquire))
+                            {
+                                stopped_mid_reload = true;
+                                break;
+                            }
                             if let Ok(Some(st)) = new_child.try_wait() {
                                 died = Some(st);
                                 break;
                             }
-                            std::thread::sleep(Duration::from_millis(100));
+                            if check.elapsed() >= Duration::from_millis(120)
+                                && log_slice_has_handshake(&runtime_log, reload_log_off)
+                            {
+                                break;
+                            }
+                            std::thread::sleep(Duration::from_millis(50));
                         }
-                        if let Some(st) = died {
+                        if stopped_mid_reload {
+                            let _ = new_child.kill();
+                            let _ = new_child.wait();
+                            break;
+                        } else if let Some(st) = died {
                             let tail = read_log_tail(&runtime_log, 400);
                             write_atomic(
                                 &cmd_result,
@@ -1463,6 +1654,8 @@ fn run_supervisor_inner(
                                 ),
                             );
                             child = None;
+                            tunnel_gone = true;
+                            break;
                         } else {
                             let npid = new_child.id();
                             child = Some(new_child);
@@ -1481,20 +1674,25 @@ fn run_supervisor_inner(
                             ),
                         );
                         child = None;
+                        tunnel_gone = true;
+                        break;
                     }
                 }
             }
         }
 
-        if let Some(ref mut c) = child {
-            if let Ok(Some(_)) = c.try_wait() {
-                child = None;
-                tunnel_gone = true;
-                break;
-            }
+        if let Some(ref mut c) = child
+            && let Ok(Some(_)) = c.try_wait()
+        {
+            child = None;
+            tunnel_gone = true;
+            break;
         }
     }
 
+    if let Some(dw) = dir_watch {
+        win32::close_dir_watch(dw);
+    }
     if let Some(h) = gui_handle {
         win32::close_handle(h);
     }
@@ -1504,6 +1702,7 @@ fn run_supervisor_inner(
         return;
     }
 
+    let had_stop_flag = stop_flag.exists();
     let last_pid = if let Some(mut c) = child.take() {
         let pid = c.id();
         let _ = c.kill();
@@ -1514,15 +1713,17 @@ fn run_supervisor_inner(
     };
     stop_own_wiresock_orphans(&cfg_path);
     let _ = win32::flush_dns_cache();
-    let stopped_ok = last_pid.map(|p| !win32::is_pid_running(p)).unwrap_or(true);
-    write_atomic(
-        &stop_result,
-        if stopped_ok {
-            "{\"stopped\":true}"
-        } else {
-            "{\"stopped\":false}"
-        },
-    );
+    if had_stop_flag {
+        let stopped_ok = last_pid.map(|p| !win32::is_pid_running(p)).unwrap_or(true);
+        write_atomic(
+            &stop_result,
+            if stopped_ok {
+                "{\"stopped\":true}"
+            } else {
+                "{\"stopped\":false}"
+            },
+        );
+    }
     let _ = fs::remove_file(&stop_flag);
 }
 
@@ -1658,7 +1859,11 @@ pub fn run_install_service_mode(args: &[String]) -> i32 {
             Ok(st) => {
                 let code = st.code().unwrap_or(1);
                 if code == 0 || code == 3010 {
-                    0
+                    if detect_wiresock_sdk().is_some_and(|ws| ws.exe_version >= rel.version) {
+                        0
+                    } else {
+                        12
+                    }
                 } else {
                     11
                 }
@@ -1806,7 +2011,11 @@ pub fn run_service_mode() {
                             run_supervisor_inner(&args, Some(&SVC_STOP_REQ));
                         }
                         Err(e) => {
-                            if !is_forbidden_system_dir(&res_p) && !win32::is_reparse_point(&res_p) {
+                            // Never write as SYSTEM unless caller is verified GoLiveRustCord.exe
+                            // AND target is strictly ...\golive-rustcord-*\activate-result.txt.
+                            if is_valid_caller_golive(gui_pid)
+                                && is_safe_activate_result_path(&res_p)
+                            {
                                 write_atomic(
                                     &res_p,
                                     &format!("1\nGOLIVE_WIRESOCK_DIRECT_ERROR: {e}"),
@@ -1915,15 +2124,22 @@ fn download_wiresock_binary(
             .open(installer)
             .map_err(|e| format!("Falha ao criar arquivo temporário: {e}"))?;
 
+        const MAX_WIRESOCK_SETUP_BYTES: u64 = 100 * 1024 * 1024;
         let mut magic = [0u8; 2];
         let mut magic_len = 0usize;
+        let mut total_written = 0u64;
+        let mut hasher = Sha256::new();
         let dl_res = crate::updater::https_get_stream_with_hosts(
             &rel.url,
             WIRESOCK_ALLOWED_HOSTS,
             cancel,
             180,
-            |done, total| on_progress(done, total),
+            on_progress,
             |chunk| {
+                let next_total = total_written.saturating_add(chunk.len() as u64);
+                if next_total > MAX_WIRESOCK_SETUP_BYTES {
+                    return Err("Instalador WireSock excedeu o limite máximo de 100 MB.".into());
+                }
                 if magic_len < 2 {
                     let take = (2 - magic_len).min(chunk.len());
                     magic[magic_len..magic_len + take].copy_from_slice(&chunk[..take]);
@@ -1934,7 +2150,10 @@ fn download_wiresock_binary(
                 }
                 out_file
                     .write_all(chunk)
-                    .map_err(|e| format!("Erro gravando instalador WireSock: {e}"))
+                    .map_err(|e| format!("Erro gravando instalador WireSock: {e}"))?;
+                hasher.update(chunk);
+                total_written = next_total;
+                Ok(())
             },
         )
         .and_then(|_| {
@@ -1948,7 +2167,7 @@ fn download_wiresock_binary(
             return Err(format!("Falha ao baixar WireSock oficial: {err}"));
         }
 
-        let got_hash = file_sha256_hex(installer)?;
+        let got_hash: String = hasher.finalize().iter().map(|b| format!("{b:02x}")).collect();
         if !got_hash.eq_ignore_ascii_case(&rel.sha256) {
             let _ = fs::remove_file(installer);
             return Err(format!(
@@ -2054,21 +2273,6 @@ pub fn download_and_install_wiresock(
     }
 }
 
-fn file_sha256_hex(path: &Path) -> Result<String, String> {
-    let mut f = fs::File::open(path).map_err(|e| format!("Falha ao abrir arquivo: {e}"))?;
-    let mut hasher = Sha256::new();
-    let mut buf = [0u8; 65536];
-    loop {
-        let n = f.read(&mut buf).map_err(|e| format!("Erro de leitura: {e}"))?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-    }
-    let d = hasher.finalize();
-    Ok(d.iter().map(|b| format!("{b:02x}")).collect())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2168,5 +2372,23 @@ Installers:
         assert!(parse_winget_wiresock_yaml(&evil_yaml).is_none());
         let bad_sha = yaml.replace("24544FC9", "ZZZZZZZZ");
         assert!(parse_winget_wiresock_yaml(&bad_sha).is_none());
+
+        let evil_sw = yaml.replace("/S /NCRC", "/S & calc.exe");
+        assert_eq!(
+            parse_winget_wiresock_yaml(&evil_sw).unwrap().silent_switches,
+            WIRESOCK_FALLBACK_SILENT
+        );
+        assert!(validate_restore_result_path(Path::new(
+            r"C:\Users\alice\AppData\Local\Temp\golive-rustcord-restore-123.json"
+        ))
+        .is_ok());
+        assert!(validate_restore_result_path(Path::new(
+            r"C:\Users\alice\AppData\Local\Temp\evil.json"
+        ))
+        .is_err());
+        assert!(validate_restore_result_path(Path::new(
+            r"C:\Users\alice\AppData\Local\Temp\..\golive-rustcord-restore-123.json"
+        ))
+        .is_err());
     }
 }

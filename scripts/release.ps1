@@ -6,6 +6,10 @@ $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
 Set-Location $root
 
+# Windows PowerShell 5.1 treats native stderr progress lines (e.g. cargo "Compiling ...") as
+# terminating errors under 'Stop'; switch to 'Continue' and check $LASTEXITCODE explicitly.
+$prevPref = $ErrorActionPreference
+$ErrorActionPreference = 'Continue'
 # Avoid recording local profile and checkout names in compiled Rust paths.
 $priorFlags = $env:CARGO_ENCODED_RUSTFLAGS
 $flags = @()
@@ -24,6 +28,7 @@ try {
 
     cargo build --release
     if ($LASTEXITCODE -ne 0) { throw "Release build failed" }
+    $ErrorActionPreference = $prevPref
 } finally {
     $env:CARGO_ENCODED_RUSTFLAGS = $priorFlags
 }
@@ -56,8 +61,11 @@ $setupUrl = ""
 $setupHash = ""
 $setupBytes = 0
 if ($IsccPath -and (Test-Path -LiteralPath $IsccPath)) {
+    $prevPref = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
     & $IsccPath "/DAppVersion=$version" (Join-Path $root 'installer\GoLiveRustCord.iss')
     if ($LASTEXITCODE -ne 0) { throw "Inno Setup build failed" }
+    $ErrorActionPreference = $prevPref
     $setup = Get-Item (Join-Path $root 'target\release\GoLiveRustCord-Setup.exe')
     $setupHash = (Get-FileHash -LiteralPath $setup.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
     $setupBytes = $setup.Length

@@ -55,7 +55,7 @@ mod imp {
     use windows_sys::Win32::System::Registry::{
         RegCloseKey, RegDeleteKeyValueW, RegEnumKeyExW, RegGetValueW, RegOpenKeyExW,
         RegSetKeyValueW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ, REG_SZ, RRF_RT_REG_BINARY,
-        RRF_RT_REG_DWORD, RRF_RT_REG_SZ,
+        RRF_RT_REG_DWORD, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ,
     };
     use windows_sys::Win32::System::Services::{
         ChangeServiceConfigW, CloseServiceHandle, ControlService, CreateServiceW, DeleteService,
@@ -63,8 +63,8 @@ mod imp {
         SetServiceObjectSecurity, StartServiceW, QUERY_SERVICE_CONFIGW, SC_MANAGER_ALL_ACCESS,
         SC_MANAGER_CONNECT, SERVICE_ALL_ACCESS, SERVICE_CONTROL_STOP, SERVICE_DEMAND_START,
         SERVICE_ERROR_NORMAL, SERVICE_QUERY_CONFIG, SERVICE_QUERY_STATUS, SERVICE_RUNNING,
-        SERVICE_START, SERVICE_STATUS, SERVICE_STOP, SERVICE_STOPPED, SERVICE_STOP_PENDING,
-        SERVICE_WIN32_OWN_PROCESS,
+        SERVICE_START, SERVICE_START_PENDING, SERVICE_STATUS, SERVICE_STOP, SERVICE_STOPPED,
+        SERVICE_STOP_PENDING, SERVICE_WIN32_OWN_PROCESS,
     };
     use windows_sys::Win32::System::Threading::{
         GetCurrentProcess, GetCurrentThread, GetExitCodeProcess, OpenProcess, OpenProcessToken,
@@ -193,6 +193,27 @@ mod imp {
         String::from_utf16_lossy(&buf[..len])
     }
 
+    pub fn best_interface_mtu_ipv4(ip: Ipv4Addr) -> Option<u32> {
+        use windows_sys::Win32::NetworkManagement::IpHelper::{
+            GetBestInterface, GetIfEntry2, MIB_IF_ROW2,
+        };
+        let dest = u32::from_ne_bytes(ip.octets());
+        let mut if_index: u32 = 0;
+        if unsafe { GetBestInterface(dest, &mut if_index) } != 0 || if_index == 0 {
+            return None;
+        }
+        let mut row: MIB_IF_ROW2 = unsafe { zeroed() };
+        row.InterfaceIndex = if_index;
+        if unsafe { GetIfEntry2(&mut row) } != 0 {
+            return None;
+        }
+        if row.Mtu >= 576 {
+            Some(row.Mtu)
+        } else {
+            None
+        }
+    }
+
     pub fn clear_orphan_tunnel_routes() -> bool {
         use windows_sys::Win32::NetworkManagement::IpHelper::{
             DeleteIpForwardEntry2, FreeMibTable, GetIfTable2, GetIpForwardTable2, MIB_IF_TABLE2,
@@ -295,7 +316,10 @@ mod imp {
         let end_addr = base_addr.checked_add(buf.len())?;
         let str_addr = us.buffer as usize;
         let byte_len = us.length as usize;
-        if str_addr < base_addr || str_addr.checked_add(byte_len)? > end_addr || byte_len % 2 != 0 {
+        if str_addr < base_addr
+            || str_addr.checked_add(byte_len)? > end_addr
+            || !byte_len.is_multiple_of(2)
+        {
             return None;
         }
         let chars = unsafe { std::slice::from_raw_parts(us.buffer, byte_len / 2) };
@@ -349,7 +373,10 @@ mod imp {
 
     pub fn is_tunnel_service_installed() -> bool {
         helper_service_exe_path().is_file()
-            && !matches!(query_service_state(TUNNEL_SERVICE_NAME), ServiceQueryResult::Missing)
+            && !matches!(
+                query_service_status_fast(TUNNEL_SERVICE_NAME),
+                ServiceQueryResult::Missing
+            )
     }
 
     fn wait_service_stopped(svc: *mut c_void, timeout_ms: u32) -> bool {
@@ -395,6 +422,16 @@ mod imp {
         std::fs::create_dir_all(helper_dir)
             .map_err(|e| format!("Falha ao criar pasta do serviço em {}: {e}", helper_dir.display()))?;
 
+        // Sweep any leftover *.old.exe files from an earlier update before copying
+        if let Ok(entries) = std::fs::read_dir(helper_dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+                if name.ends_with(".old.exe") {
+                    let _ = std::fs::remove_file(entry.path());
+                }
+            }
+        }
+
         // Replace binary cleanly (rename-aside if momentarily locked)
         if let Err(first_err) = std::fs::copy(source_exe, &helper_exe) {
             let old = helper_exe.with_extension("old.exe");
@@ -422,23 +459,37 @@ mod imp {
                     GetLastError()
                 ));
             }
-            let mut svc = CreateServiceW(
-                scm,
-                svc_name_w.as_ptr(),
-                display_w.as_ptr(),
-                SERVICE_ALL_ACCESS,
-                SERVICE_WIN32_OWN_PROCESS,
-                SERVICE_DEMAND_START,
-                SERVICE_ERROR_NORMAL,
-                bin_path_w.as_ptr(),
-                null(),
-                null_mut(),
-                null(),
-                null(),
-                null(),
-            );
+            const ERROR_SERVICE_MARKED_FOR_DELETE: u32 = 1072;
+            let mut svc = null_mut();
+            let mut create_err = 0u32;
+            for attempt in 0..10 {
+                svc = CreateServiceW(
+                    scm,
+                    svc_name_w.as_ptr(),
+                    display_w.as_ptr(),
+                    SERVICE_ALL_ACCESS,
+                    SERVICE_WIN32_OWN_PROCESS,
+                    SERVICE_DEMAND_START,
+                    SERVICE_ERROR_NORMAL,
+                    bin_path_w.as_ptr(),
+                    null(),
+                    null_mut(),
+                    null(),
+                    null(),
+                    null(),
+                );
+                if !svc.is_null() {
+                    break;
+                }
+                create_err = GetLastError();
+                if create_err == ERROR_SERVICE_MARKED_FOR_DELETE && attempt < 9 {
+                    std::thread::sleep(std::time::Duration::from_millis(300));
+                    continue;
+                }
+                break;
+            }
             if svc.is_null() {
-                let err = GetLastError();
+                let err = create_err;
                 if err == ERROR_SERVICE_EXISTS {
                     svc = OpenServiceW(scm, svc_name_w.as_ptr(), SERVICE_ALL_ACCESS);
                     if svc.is_null() {
@@ -516,11 +567,11 @@ mod imp {
             }
         }
         let helper_exe = helper_service_exe_path();
-        if let Some(dir) = helper_exe.parent() {
-            if dir.exists() {
-                let _ = std::fs::remove_file(&helper_exe);
-                let _ = std::fs::remove_dir_all(dir);
-            }
+        if let Some(dir) = helper_exe.parent()
+            && dir.exists()
+        {
+            let _ = std::fs::remove_file(&helper_exe);
+            let _ = std::fs::remove_dir_all(dir);
         }
         Ok(())
     }
@@ -538,6 +589,23 @@ mod imp {
                 return false;
             }
             let mut st: SERVICE_STATUS = zeroed();
+            if QueryServiceStatus(svc, &mut st) != 0 && st.dwCurrentState == SERVICE_START_PENDING {
+                let wait_start = std::time::Instant::now();
+                let limit = std::time::Duration::from_millis(2000);
+                while wait_start.elapsed() < limit {
+                    std::thread::sleep(std::time::Duration::from_millis(60));
+                    if QueryServiceStatus(svc, &mut st) == 0
+                        || st.dwCurrentState != SERVICE_START_PENDING
+                    {
+                        break;
+                    }
+                }
+            }
+            if st.dwCurrentState == SERVICE_STOPPED {
+                CloseServiceHandle(svc);
+                CloseServiceHandle(scm);
+                return true;
+            }
             let _ = ControlService(svc, SERVICE_CONTROL_STOP, &mut st);
             let stopped = wait_service_stopped(svc, 5000);
             CloseServiceHandle(svc);
@@ -636,8 +704,19 @@ mod imp {
     }
 
     pub fn enumerate_processes_by_name(image_name: &str) -> Vec<(u32, Option<PathBuf>)> {
+        snapshot_processes_by_names(&[image_name])
+            .into_iter()
+            .map(|(_, pid, path)| (pid, path))
+            .collect()
+    }
+
+    /// Single Toolhelp32 snapshot pass matching multiple executable image names.
+    pub fn snapshot_processes_by_names(targets: &[&str]) -> Vec<(String, u32, Option<PathBuf>)> {
         let mut out = Vec::new();
-        let target = image_name.to_ascii_lowercase();
+        if targets.is_empty() {
+            return out;
+        }
+        let lowered: Vec<String> = targets.iter().map(|t| t.to_ascii_lowercase()).collect();
         unsafe {
             let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
             if snap == INVALID_HANDLE_VALUE || snap.is_null() {
@@ -647,10 +726,13 @@ mod imp {
             entry.dwSize = size_of::<PROCESSENTRY32W>() as u32;
             if Process32FirstW(snap, &mut entry) != 0 {
                 loop {
-                    let name = utf16_z_to_string(&entry.szExeFile);
-                    if name.eq_ignore_ascii_case(&target) && entry.th32ProcessID != 0 {
-                        let path = query_image_path_for_pid(entry.th32ProcessID);
-                        out.push((entry.th32ProcessID, path));
+                    if entry.th32ProcessID != 0 {
+                        let name = utf16_z_to_string(&entry.szExeFile);
+                        let name_lc = name.to_ascii_lowercase();
+                        if let Some(matched) = lowered.iter().find(|t| **t == name_lc) {
+                            let path = query_image_path_for_pid(entry.th32ProcessID);
+                            out.push((matched.clone(), entry.th32ProcessID, path));
+                        }
                     }
                     if Process32NextW(snap, &mut entry) == 0 {
                         break;
@@ -720,7 +802,7 @@ mod imp {
             if size == 0 {
                 return None;
             }
-            let mut buf = vec![0u8; size as usize];
+            let mut buf = vec![0u64; (size as usize).div_ceil(8)];
             if GetFileVersionInfoW(path_w.as_ptr(), 0, size, buf.as_mut_ptr() as *mut c_void) == 0 {
                 return None;
             }
@@ -733,7 +815,7 @@ mod imp {
             {
                 return None;
             }
-            let info = &*(ptr as *const VsFixedFileInfo);
+            let info = std::ptr::read_unaligned(ptr as *const VsFixedFileInfo);
             if info.dw_signature != VS_FIXEDFILEINFO_SIGNATURE {
                 return None;
             }
@@ -769,10 +851,10 @@ mod imp {
             modified: meta.modified().ok(),
         };
         let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-        if let Ok(guard) = cache.lock() {
-            if let Some(hit) = guard.get(&key) {
-                return hit.clone();
-            }
+        if let Ok(guard) = cache.lock()
+            && let Some(hit) = guard.get(&key)
+        {
+            return hit.clone();
         }
         let val = read_fixed_version_uncached(path);
         if let Ok(mut guard) = cache.lock() {
@@ -790,6 +872,44 @@ mod imp {
 
     pub fn read_pe_product_version(path: &Path) -> Option<String> {
         read_fixed_version_cached(path).map(|v| v.product_ver)
+    }
+
+    /// Lightweight status-only service query (skips QueryServiceConfigW / registry RPC).
+    pub fn query_service_status_fast(name: &str) -> ServiceQueryResult {
+        unsafe {
+            let scm = OpenSCManagerW(null(), null(), SC_MANAGER_CONNECT);
+            if scm.is_null() {
+                return ServiceQueryResult::Missing;
+            }
+            let name_w = wide(name);
+            let svc = OpenServiceW(scm, name_w.as_ptr(), SERVICE_QUERY_STATUS);
+            if svc.is_null() {
+                CloseServiceHandle(scm);
+                return ServiceQueryResult::Missing;
+            }
+            let mut status: SERVICE_STATUS = zeroed();
+            let ok = QueryServiceStatus(svc, &mut status);
+            CloseServiceHandle(svc);
+            CloseServiceHandle(scm);
+            if ok == 0 {
+                return ServiceQueryResult::Missing;
+            }
+            match status.dwCurrentState {
+                SERVICE_RUNNING => ServiceQueryResult::Running { binary_path: None },
+                SERVICE_STOPPED => ServiceQueryResult::Stopped { binary_path: None },
+                other => ServiceQueryResult::Other {
+                    state: other,
+                    binary_path: None,
+                },
+            }
+        }
+    }
+
+    pub fn is_service_running_fast(name: &str) -> bool {
+        matches!(
+            query_service_status_fast(name),
+            ServiceQueryResult::Running { .. }
+        )
     }
 
     pub fn query_service_state(name: &str) -> ServiceQueryResult {
@@ -840,7 +960,7 @@ mod imp {
             let mut needed: u32 = 0;
             let _ = QueryServiceConfigW(svc, null_mut(), 0, &mut needed);
             if needed > 0 && needed <= 65_536 {
-                let mut buf = vec![0u8; needed as usize];
+                let mut buf = vec![0u64; (needed as usize).div_ceil(8)];
                 let cfg_ptr = buf.as_mut_ptr() as *mut QUERY_SERVICE_CONFIGW;
                 if QueryServiceConfigW(svc, cfg_ptr, needed, &mut needed) != 0 {
                     let bp = (*cfg_ptr).lpBinaryPathName;
@@ -877,7 +997,7 @@ mod imp {
         let payload = b"GoLiveRustCordPingProbe012345678";
         let dest = u32::from_ne_bytes(ip.octets());
         let reply_size = (size_of::<IcmpEchoReply>() + payload.len() + 64) as u32;
-        let mut reply_buf = vec![0u8; reply_size as usize];
+        let mut reply_buf = vec![0u64; (reply_size as usize).div_ceil(8)];
         unsafe {
             let handle = IcmpCreateFile();
             if handle.is_null() || handle == INVALID_HANDLE_VALUE {
@@ -923,7 +1043,7 @@ mod imp {
             options_data: null_mut(),
         };
         let reply_size = (size_of::<IcmpEchoReply>() + payload.len() + 64) as u32;
-        let mut reply_buf = vec![0u8; reply_size as usize];
+        let mut reply_buf = vec![0u64; (reply_size as usize).div_ceil(8)];
         unsafe {
             let handle = IcmpCreateFile();
             if handle.is_null() || handle == INVALID_HANDLE_VALUE {
@@ -1010,6 +1130,19 @@ mod imp {
             let attrs = GetFileAttributesW(p_w.as_ptr());
             attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0
         }
+    }
+
+    /// Walks `path` and all existing ancestors; returns true if any existing component is a reparse point/junction.
+    pub fn has_reparse_point_in_ancestors(path: &Path) -> bool {
+        for anc in path.ancestors() {
+            if anc.as_os_str().is_empty() {
+                continue;
+            }
+            if is_reparse_point(anc) {
+                return true;
+            }
+        }
+        false
     }
 
     pub fn set_low_priority(low: bool) {
@@ -1106,20 +1239,20 @@ mod imp {
                 hive,
                 sub_w.as_ptr(),
                 val_ptr,
-                RRF_RT_REG_SZ,
+                RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ,
                 null_mut(),
                 null_mut(),
                 &mut bytes,
             );
-            if status != 0 || bytes < 2 || bytes > 65_536 {
+            if status != 0 || !(2..=65_536).contains(&bytes) {
                 return None;
             }
-            let mut buf = vec![0u16; (bytes as usize + 1) / 2];
+            let mut buf = vec![0u16; (bytes as usize).div_ceil(2)];
             let status = RegGetValueW(
                 hive,
                 sub_w.as_ptr(),
                 val_ptr,
-                RRF_RT_REG_SZ,
+                RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ,
                 null_mut(),
                 buf.as_mut_ptr() as *mut c_void,
                 &mut bytes,
@@ -1325,16 +1458,64 @@ mod imp {
         unsafe { WaitForSingleObject(raw as HANDLE, 0) == WAIT_OBJECT_0 }
     }
 
+    pub fn watch_dir_changes(dir: &Path) -> Option<isize> {
+        use windows_sys::Win32::Storage::FileSystem::{
+            FindFirstChangeNotificationW, FILE_NOTIFY_CHANGE_FILE_NAME,
+            FILE_NOTIFY_CHANGE_LAST_WRITE,
+        };
+        let dir_w = wide(&dir.to_string_lossy());
+        let h = unsafe {
+            FindFirstChangeNotificationW(
+                dir_w.as_ptr(),
+                FALSE,
+                FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_LAST_WRITE,
+            )
+        };
+        if h.is_null() || h == INVALID_HANDLE_VALUE {
+            None
+        } else {
+            Some(h as isize)
+        }
+    }
+
+    pub fn reset_dir_watch(raw: isize) -> bool {
+        use windows_sys::Win32::Storage::FileSystem::FindNextChangeNotification;
+        if raw == 0 || raw == INVALID_HANDLE_VALUE as isize {
+            return false;
+        }
+        unsafe { FindNextChangeNotification(raw as HANDLE) != 0 }
+    }
+
+    pub fn close_dir_watch(raw: isize) {
+        use windows_sys::Win32::Storage::FileSystem::FindCloseChangeNotification;
+        if raw != 0 && raw != INVALID_HANDLE_VALUE as isize {
+            unsafe {
+                let _ = FindCloseChangeNotification(raw as HANDLE);
+            }
+        }
+    }
+
+    pub fn set_console_utf8() {
+        unsafe {
+            let _ = windows_sys::Win32::System::Console::SetConsoleOutputCP(65001);
+        }
+    }
+
     pub fn wait_any_handle(handles: &[isize], timeout_ms: u32) -> Option<usize> {
         use windows_sys::Win32::System::Threading::WaitForMultipleObjects;
-        let ptrs: Vec<HANDLE> = handles.iter().copied().filter(|&h| h != 0).map(|h| h as HANDLE).collect();
+        let ptrs: Vec<HANDLE> = handles
+            .iter()
+            .copied()
+            .filter(|&h| h != 0 && h != INVALID_HANDLE_VALUE as isize)
+            .map(|h| h as HANDLE)
+            .collect();
         if ptrs.is_empty() {
             std::thread::sleep(std::time::Duration::from_millis(timeout_ms as u64));
             return None;
         }
         let res = unsafe { WaitForMultipleObjects(ptrs.len() as u32, ptrs.as_ptr(), FALSE, timeout_ms) };
-        if res >= WAIT_OBJECT_0 && res < WAIT_OBJECT_0 + (ptrs.len() as u32) {
-            Some((res - WAIT_OBJECT_0) as usize)
+        if res < (ptrs.len() as u32) {
+            Some(res as usize)
         } else {
             None
         }
@@ -1400,69 +1581,71 @@ mod imp {
         None
     }
 
+    struct UxThemeFns {
+        set_preferred_app_mode: Option<unsafe extern "system" fn(i32) -> i32>,
+        flush_menu_themes: Option<unsafe extern "system" fn()>,
+        allow_dark_mode_for_window: Option<
+            unsafe extern "system" fn(windows_sys::Win32::Foundation::HWND, i32) -> i32,
+        >,
+    }
+
+    fn uxtheme() -> &'static UxThemeFns {
+        use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+        static UX: OnceLock<UxThemeFns> = OnceLock::new();
+        UX.get_or_init(|| unsafe {
+            let dll = wide("uxtheme.dll");
+            let hmod = LoadLibraryW(dll.as_ptr());
+            if hmod.is_null() {
+                return UxThemeFns {
+                    set_preferred_app_mode: None,
+                    flush_menu_themes: None,
+                    allow_dark_mode_for_window: None,
+                };
+            }
+            let set_preferred_app_mode = GetProcAddress(hmod, 135usize as *const u8)
+                .map(|p| std::mem::transmute(p));
+            let flush_menu_themes = GetProcAddress(hmod, 136usize as *const u8)
+                .map(|p| std::mem::transmute(p));
+            let allow_dark_mode_for_window = GetProcAddress(hmod, 133usize as *const u8)
+                .map(|p| std::mem::transmute(p));
+            UxThemeFns {
+                set_preferred_app_mode,
+                flush_menu_themes,
+                allow_dark_mode_for_window,
+            }
+        })
+    }
+
     /// Calls undocumented Windows 10/11 `uxtheme.dll` ordinals (`SetPreferredAppMode` #135,
     /// `FlushMenuThemes` #136) so native Win32 popup menus (tray menu, system menu, file dialogs)
     /// always render in dark mode regardless of the user's Windows theme.
     pub fn enable_dark_mode_app() {
-        use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
-        let dll = wide("uxtheme.dll");
+        let ux = uxtheme();
         unsafe {
-            let hmod = LoadLibraryW(dll.as_ptr());
-            if hmod.is_null() {
-                return;
+            if let Some(f) = ux.set_preferred_app_mode {
+                let _ = f(2); // ForceDark
             }
-            // Ordinal 135: SetPreferredAppMode(PreferredAppMode::ForceDark = 2)
-            let ord_135 = 135usize as *const u8;
-            if let Some(proc_fn) = GetProcAddress(hmod, ord_135) {
-                let set_preferred: unsafe extern "system" fn(i32) -> i32 =
-                    std::mem::transmute(proc_fn);
-                let _ = set_preferred(2);
-            }
-            // Ordinal 136: FlushMenuThemes()
-            let ord_136 = 136usize as *const u8;
-            if let Some(proc_fn) = GetProcAddress(hmod, ord_136) {
-                let flush: unsafe extern "system" fn() = std::mem::transmute(proc_fn);
-                flush();
+            if let Some(f) = ux.flush_menu_themes {
+                f();
             }
         }
     }
 
     pub fn flush_menu_themes() {
-        use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
-        let dll = wide("uxtheme.dll");
-        unsafe {
-            let hmod = LoadLibraryW(dll.as_ptr());
-            if hmod.is_null() {
-                return;
-            }
-            let ord_136 = 136usize as *const u8;
-            if let Some(proc_fn) = GetProcAddress(hmod, ord_136) {
-                let flush: unsafe extern "system" fn() = std::mem::transmute(proc_fn);
-                flush();
-            }
+        if let Some(f) = uxtheme().flush_menu_themes {
+            unsafe { f() };
         }
     }
 
     pub fn allow_dark_mode_for_window(hwnd: isize) {
         use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
-        use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
         if hwnd == 0 {
             return;
         }
         let h = hwnd as windows_sys::Win32::Foundation::HWND;
         unsafe {
-            let dll = wide("uxtheme.dll");
-            let hmod = LoadLibraryW(dll.as_ptr());
-            if !hmod.is_null() {
-                // Ordinal 133: AllowDarkModeForWindow(HWND, BOOL)
-                let ord_133 = 133usize as *const u8;
-                if let Some(proc_fn) = GetProcAddress(hmod, ord_133) {
-                    let allow: unsafe extern "system" fn(
-                        windows_sys::Win32::Foundation::HWND,
-                        i32,
-                    ) -> i32 = std::mem::transmute(proc_fn);
-                    let _ = allow(h, 1);
-                }
+            if let Some(f) = uxtheme().allow_dark_mode_for_window {
+                let _ = f(h, 1);
             }
             let dark: u32 = 1;
             let hr = DwmSetWindowAttribute(
@@ -1500,6 +1683,29 @@ mod stub {
     pub fn enumerate_processes_by_name(_image_name: &str) -> Vec<(u32, Option<PathBuf>)> {
         Vec::new()
     }
+    pub fn snapshot_processes_by_names(_targets: &[&str]) -> Vec<(String, u32, Option<PathBuf>)> {
+        Vec::new()
+    }
+    pub fn best_interface_mtu_ipv4(_ip: Ipv4Addr) -> Option<u32> {
+        None
+    }
+    pub fn query_service_status_fast(_name: &str) -> ServiceQueryResult {
+        ServiceQueryResult::Missing
+    }
+    pub fn is_service_running_fast(_name: &str) -> bool {
+        false
+    }
+    pub fn has_reparse_point_in_ancestors(_path: &Path) -> bool {
+        false
+    }
+    pub fn watch_dir_changes(_dir: &Path) -> Option<isize> {
+        None
+    }
+    pub fn reset_dir_watch(_raw: isize) -> bool {
+        false
+    }
+    pub fn close_dir_watch(_raw: isize) {}
+    pub fn set_console_utf8() {}
     pub fn is_pid_running(_pid: u32) -> bool {
         false
     }
@@ -1599,6 +1805,27 @@ mod stub {
     pub fn stop_tunnel_service() -> bool {
         false
     }
+    pub fn best_interface_mtu_ipv4(ip: Ipv4Addr) -> Option<u32> {
+        use windows_sys::Win32::NetworkManagement::IpHelper::{
+            GetBestInterface, GetIfEntry2, MIB_IF_ROW2,
+        };
+        let dest = u32::from_ne_bytes(ip.octets());
+        let mut if_index: u32 = 0;
+        if unsafe { GetBestInterface(dest, &mut if_index) } != 0 || if_index == 0 {
+            return None;
+        }
+        let mut row: MIB_IF_ROW2 = unsafe { zeroed() };
+        row.InterfaceIndex = if_index;
+        if unsafe { GetIfEntry2(&mut row) } != 0 {
+            return None;
+        }
+        if row.Mtu >= 576 {
+            Some(row.Mtu)
+        } else {
+            None
+        }
+    }
+
     pub fn clear_orphan_tunnel_routes() -> bool {
         false
     }

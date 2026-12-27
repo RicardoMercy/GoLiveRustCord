@@ -237,10 +237,26 @@ pub fn load_settings(data_dir: &Path) -> AppSettings {
 }
 
 pub fn save_settings(data_dir: &Path, settings: &AppSettings) -> Result<(), String> {
+    use std::io::Write;
     let path = settings_path(data_dir);
+    let tmp = data_dir.join(format!("settings.json.tmp.{}", std::process::id()));
     let json = serde_json::to_string_pretty(settings)
         .map_err(|e| format!("Falha ao serializar settings.json: {e}"))?;
-    fs::write(&path, json).map_err(|e| format!("Falha ao salvar settings.json: {e}"))
+    let mut f = fs::File::create(&tmp)
+        .map_err(|e| format!("Falha ao criar settings.json.tmp: {e}"))?;
+    f.write_all(json.as_bytes())
+        .and_then(|_| f.sync_all())
+        .map_err(|e| {
+            let _ = fs::remove_file(&tmp);
+            format!("Falha ao gravar settings.json.tmp: {e}")
+        })?;
+    drop(f);
+    if let Err(e) = fs::rename(&tmp, &path) {
+        // Windows rename onto existing file can fail in rare AV lock cases; fallback cleanly.
+        let _ = fs::copy(&tmp, &path).map_err(|_| format!("Falha ao salvar settings.json: {e}"))?;
+        let _ = fs::remove_file(&tmp);
+    }
+    Ok(())
 }
 
 pub fn ensure_device_seed(data_dir: &Path, settings: &mut AppSettings) {
@@ -772,18 +788,44 @@ pub fn pick_next_route_with_cooldown<'a>(
     None
 }
 
-pub fn import_custom_conf(data_dir: &Path, src: &Path) -> Result<String, String> {
+pub fn import_custom_conf(data_dir: &Path, src: &Path) -> Result<(String, String), String> {
     let raw = fs::read_to_string(src)
         .map_err(|e| format!("Não consegui ler o arquivo .conf: {e}"))?;
-    validate_wireguard_config(&raw)?;
-    let fname = src
+    let ep = validate_wireguard_config(&raw)?;
+    let orig_name = src
         .file_name()
         .and_then(|n| n.to_str())
         .ok_or_else(|| "Nome de arquivo inválido.".to_string())?;
-    let dest = custom_routes_dir(data_dir).join(fname);
+    let stem = Path::new(orig_name)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("custom")
+        .trim();
+    let safe_stem: String = stem
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let fname = if safe_stem.is_empty() {
+        "custom.conf".to_string()
+    } else {
+        format!("{safe_stem}.conf")
+    };
+    let dest = custom_routes_dir(data_dir).join(&fname);
     fs::write(&dest, raw.as_bytes())
         .map_err(|e| format!("Não consegui copiar o .conf para rotas/: {e}"))?;
-    Ok(format!("custom:{fname}"))
+    let kh = private_key_hash(&extract_private_key(&raw));
+    let dk = dedupe_key(&kh, &ep.host, ep.port);
+    Ok((format!("custom:{fname}"), dk))
+}
+
+pub fn route_dedupe_key(r: &RouteProfile) -> String {
+    dedupe_key(&r.key_hash, &r.endpoint_host, r.endpoint_port)
 }
 
 #[cfg(test)]
