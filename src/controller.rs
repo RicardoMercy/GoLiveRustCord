@@ -348,7 +348,7 @@ pub fn build_diagnostic_report_from_snapshot(s: &SharedSnapshot) -> String {
         .map(|m| format!("{m}ms"))
         .unwrap_or_else(|| "-".into());
     report.push_str(&format!(
-        "rustcord_log_telemetria: existe={} path={} gateway={} gw_last_disc={} voz={}({}) udp_ping={udp_ping_str} (max={max_udp_ping_str}) voz_discs={} last_disc={} voz_rx={} ocultados={}({}%) gaps={} worst_tick={}ms stream={:?}(tx={} waiting_peer={}) {} {} {}fps {}kbps drop={} kf={} stall={}\n",
+        "rustcord_log_telemetria: existe={} path={} gateway={} gw_last_disc={} voz={}({}) udp_ping={udp_ping_str} (max={max_udp_ping_str}) voz_discs={} last_disc={} voz_rx={} ocultados={}({}%) gaps={} worst_tick={}ms stream={:?}(tx={} waiting_peer={}) {} {} {}fps {}kbps drop={} kf={}(+{}) stream_drop={} stall={}\n",
         s.telemetry.log_exists,
         s.telemetry
             .log_path
@@ -375,6 +375,8 @@ pub fn build_diagnostic_report_from_snapshot(s: &SharedSnapshot) -> String {
         s.telemetry.last_kbps,
         s.telemetry.last_dropped,
         s.telemetry.last_keyframe_requests,
+        s.telemetry.keyframe_request_delta,
+        s.telemetry.last_stream_drop_reason.as_deref().unwrap_or("-"),
         s.telemetry.last_video_stall_detail.as_deref().unwrap_or("-"),
     ));
 
@@ -569,6 +571,8 @@ fn worker_loop(
     let mut adaptive_locked_continuous = false;
     let mut standby_recovery_count: u32 = 0;
     let mut standby_idle_since: Option<Instant> = None;
+    let mut stream_seen_while_active = false;
+    let mut active_idle_since: Option<Instant> = None;
     let mut ping_result_rx: Option<Receiver<(String, Option<u32>, u32)>> = None;
     let mut ping_remaining: usize = 0;
     let mut ping_silent = false;
@@ -633,9 +637,13 @@ fn worker_loop(
         let timeout = {
             let s = state.lock().unwrap();
             let active_running = active_handle.as_ref().is_some_and(|h| !h.paused);
-            if active_running || s.busy || s.pinging {
+            let in_standby = active_handle.as_ref().is_some_and(|h| h.paused);
+            if in_standby {
+                // Fast standby poll so new streams wake the tunnel before WebRTC handshake completes!
+                Duration::from_millis(200)
+            } else if active_running || s.busy || s.pinging {
                 Duration::from_millis(500)
-            } else if active_handle.is_some() || window_visible.load(Ordering::Relaxed) {
+            } else if window_visible.load(Ordering::Relaxed) {
                 Duration::from_millis(1000)
             } else if s.rustcord_pids.is_empty() {
                 Duration::from_millis(5000)
@@ -673,6 +681,8 @@ fn worker_loop(
                         adaptive_locked_continuous = false;
                         standby_recovery_count = 0;
                         standby_idle_since = None;
+                        stream_seen_while_active = false;
+                        active_idle_since = None;
                         if let Ok(mut s) = state.lock() {
                             s.status = TunnelStatus::Inactive;
                             s.economy_hold_note = None;
@@ -1368,6 +1378,8 @@ fn worker_loop(
                             adaptive_locked_continuous = false;
                             standby_recovery_count = 0;
                             standby_idle_since = None;
+                            stream_seen_while_active = !matches!(tailer.telemetry.watch_phase, WatchPhase::Idle);
+                            active_idle_since = None;
                             active_route_id = Some(act.route_id.clone());
                             active_route_key_hash = Some(act.key_hash.clone());
                             active_route_key_label = Some(act.key_label.clone());
@@ -2011,6 +2023,8 @@ fn worker_loop(
                     match paused_res {
                         Some(Ok(())) => {
                             standby_idle_since = None;
+                            stream_seen_while_active = false;
+                            active_idle_since = None;
                             if let Ok(mut s) = state.lock() {
                                 s.busy = false;
                                 s.busy_message = None;
@@ -2161,6 +2175,8 @@ fn worker_loop(
                     } else if let (true, Some(route)) = (resume_err.is_none(), route_opt) {
                         tailer.reset_stream_timers();
                         standby_idle_since = None;
+                        stream_seen_while_active = !matches!(tailer.telemetry.watch_phase, WatchPhase::Idle);
+                        active_idle_since = None;
                         if lock_continuous {
                             adaptive_locked_continuous = true;
                         } else {
@@ -2215,7 +2231,9 @@ fn worker_loop(
                         session_mtu_cap = crate::ping::DEFAULT_WG_MTU;
                         last_mtu_stepdown_at = None;
                         // Remember current stream so auto-activate doesn't immediately fight a manual disconnect.
-                        if tailer.telemetry.watch_phase == WatchPhase::StuckZeroKbps {
+                        if tailer.telemetry.watch_phase == WatchPhase::StuckZeroKbps
+                            || tailer.telemetry.pli_storm_since.is_some()
+                        {
                             auto_triggered_for_stream = Some(
                                 tailer
                                     .telemetry
@@ -2233,6 +2251,8 @@ fn worker_loop(
                         adaptive_locked_continuous = false;
                         standby_recovery_count = 0;
                         standby_idle_since = None;
+                        stream_seen_while_active = false;
+                        active_idle_since = None;
                         if let Ok(mut s) = state.lock() {
                             s.busy = true;
                             s.busy_message = Some("Desligando túnel WireSock…".into());
@@ -2289,6 +2309,8 @@ fn worker_loop(
                         adaptive_locked_continuous = false;
                         standby_recovery_count = 0;
                         standby_idle_since = None;
+                        stream_seen_while_active = false;
+                        active_idle_since = None;
                         let _ = h.stop(&logger);
                     }
                     if let Ok(mut s) = state.lock() {
@@ -2503,16 +2525,16 @@ fn worker_loop(
                     ParsedLogEvent::VoiceGaveUp { attempts, reason } => {
                         logger.error("rustcord-log", format!("Voz desistiu após {attempts}x: {reason}"));
                     }
-                    ParsedLogEvent::GoLiveWaitingForPeer => {
+                    ParsedLogEvent::GoLiveWaitingForPeer(_) => {
                         logger.info("rustcord-log", "Sua Go Live está pronta — aguardando 1º espectador.");
                     }
-                    ParsedLogEvent::GoLiveLive => {
+                    ParsedLogEvent::GoLiveLive(_) => {
                         logger.info("rustcord-log", "Sua Go Live entrou no ar no RustCord.");
                     }
                     ParsedLogEvent::GoLiveVideoStalled { detail } => {
                         logger.warn("rustcord-log", format!("Vídeo Go Live travado (10s): {detail}"));
                     }
-                    ParsedLogEvent::WatchConnected => {
+                    ParsedLogEvent::WatchConnected(_) => {
                         logger.info("rustcord-log", "Stream conectada no RustCord.");
                     }
                     ParsedLogEvent::GoLiveStats {
@@ -2522,7 +2544,17 @@ fn worker_loop(
                         waiting_for_peer: false,
                         ..
                     } if *kbps > 0 || *fps > 0 => {
-                        logger.info("rustcord-log", format!("Go Live fluindo: {resolution} {fps}fps {kbps}kbps."));
+                        if let Some(_) = tailer.telemetry.pli_storm_since {
+                            logger.warn(
+                                "rustcord-log",
+                                format!(
+                                    "Go Live com tempestade de keyframes (+{}/10s): {resolution} {fps}fps {kbps}kbps.",
+                                    tailer.telemetry.keyframe_request_delta
+                                ),
+                            );
+                        } else {
+                            logger.info("rustcord-log", format!("Go Live fluindo: {resolution} {fps}fps {kbps}kbps."));
+                        }
                     }
                     ParsedLogEvent::WatchStats {
                         resolution,
@@ -2532,7 +2564,16 @@ fn worker_loop(
                     } if *kbps > 0 || *fps > 0 => {
                         logger.info("rustcord-log", format!("Vídeo fluindo: {resolution} {fps}fps {kbps}kbps."));
                     }
-                    ParsedLogEvent::WatchStopped => {
+                    ParsedLogEvent::StreamEnded {
+                        stream_id,
+                        reason: Some(reason),
+                    } => {
+                        logger.warn(
+                            "rustcord-log",
+                            format!("Transmissão {stream_id} caiu involuntariamente: {reason}"),
+                        );
+                    }
+                    ParsedLogEvent::StreamEnded { reason: None, .. } | ParsedLogEvent::WatchStopped => {
                         adaptive_locked_continuous = false;
                         standby_recovery_count = 0;
                         standby_idle_since = None;
@@ -2560,6 +2601,8 @@ fn worker_loop(
             adaptive_locked_continuous = false;
             standby_recovery_count = 0;
             standby_idle_since = None;
+            stream_seen_while_active = false;
+            active_idle_since = None;
             if was_paused {
                 logger.info("wiresock", "Supervisor em standby encerrou normalmente.");
                 if let Ok(mut s) = state.lock() {
@@ -2616,7 +2659,14 @@ fn worker_loop(
                 let elapsed = handle.started_at.elapsed().as_secs();
                 active_elapsed = Some(elapsed);
 
-                // Adaptive economy release (keeps elevated supervisor alive in 0%-CPU standby!)
+                if tailer.telemetry.watch_phase != WatchPhase::Idle {
+                    stream_seen_while_active = true;
+                    active_idle_since = None;
+                } else if stream_seen_while_active {
+                    active_idle_since.get_or_insert(now);
+                }
+
+                // Adaptive economy release (never disconnects mid-stream; enters 0%-CPU standby after stream ends!)
                 let effective_eco_mode = if adaptive_locked_continuous
                     || economy_mode_now == EconomyMode::Off
                 {
@@ -2630,6 +2680,8 @@ fn worker_loop(
                     effective_eco_mode,
                     5,
                     fixed_timer_secs_now,
+                    stream_seen_while_active,
+                    active_idle_since,
                     &tailer.telemetry,
                 );
                 economy_trigger = econ.release_reason;
@@ -2724,26 +2776,39 @@ fn worker_loop(
             });
         } else if active_is_running && rustcord_alive && tailer.telemetry.watch_phase == WatchPhase::StuckZeroKbps {
             block_alert = Some("Stream travada em 0 kbps com o túnel ativo. Escolha outra rota em 'Rotas'.".into());
+        } else if active_is_running && rustcord_alive && tailer.telemetry.pli_storm_since.is_some() {
+            let delta = tailer.telemetry.keyframe_request_delta;
+            block_alert = Some(format!(
+                "Go Live sem vídeo para espectadores (tempestade de keyframes +{delta}/10s). Ajustando automaticamente ou troque de rota em 'Rotas'."
+            ));
         } else if active_is_running && rustcord_alive && voice_degraded_recently {
             let pct = tailer.telemetry.voice_loss_pct;
             let conc = tailer.telemetry.voice_packets_concealed;
             block_alert = Some(if economy_mode_now == EconomyMode::Off {
-                format!("Voz degradada na VPN ({conc} ocultados / ~{pct}%). Desmarque 'Forçar túnel contínuo' nas Configurações ou troque de rota!")
+                format!("Voz degradada na VPN ({conc} ocultados / ~{pct}%). Desmarque 'Manter túnel ligado após encerrar a live' nas Configurações ou troque de rota!")
             } else {
                 format!("Perda de pacotes na rota atual ({conc} ocultados / ~{pct}%).")
             });
         } else if active_handle.is_none()
             && rustcord_alive
-            && tailer.telemetry.watch_phase == WatchPhase::StuckZeroKbps
+            && (tailer.telemetry.watch_phase == WatchPhase::StuckZeroKbps
+                || tailer.telemetry.pli_storm_since.is_some())
         {
             let hk_hint = if hk_enabled_now && !hk_shortcut_now.is_empty() {
                 format!(" ou pressione {hk_shortcut_now}")
             } else {
                 String::new()
             };
-            block_alert = Some(format!(
-                "Stream travada em 0x0 / 0fps / 0kbps (provável bloqueio da operadora). Clique no botão principal para ativar o túnel{hk_hint}."
-            ));
+            block_alert = Some(if tailer.telemetry.pli_storm_since.is_some() {
+                let delta = tailer.telemetry.keyframe_request_delta;
+                format!(
+                    "Go Live sem vídeo para espectadores (tempestade de keyframes +{delta}/10s). Clique no botão principal para ativar o túnel{hk_hint}."
+                )
+            } else {
+                format!(
+                    "Stream travada em 0x0 / 0fps / 0kbps (provável bloqueio da operadora). Clique no botão principal para ativar o túnel{hk_hint}."
+                )
+            });
             if auto_activate_now && wiresock_installed {
                 let sk = tailer
                     .telemetry
@@ -2752,11 +2817,14 @@ fn worker_loop(
                     .unwrap_or_else(|| "default".into());
                 if auto_triggered_for_stream.as_deref() != Some(sk.as_str()) {
                     auto_triggered_for_stream = Some(sk);
-                    logger.warn("deteccao", "Stream travada detectada — auto-ativando túnel!");
+                    logger.warn("deteccao", "Stream travada/sem vídeo detectada — auto-ativando túnel!");
                     let _ = self_tx.send(ControllerCmd::ActivateTunnel);
                 }
             }
-        } else if matches!(tailer.telemetry.watch_phase, WatchPhase::Idle | WatchPhase::Flowing) {
+        } else if matches!(tailer.telemetry.watch_phase, WatchPhase::Idle)
+            || (tailer.telemetry.watch_phase == WatchPhase::Flowing
+                && tailer.telemetry.pli_storm_since.is_none())
+        {
             auto_triggered_for_stream = None;
         }
 

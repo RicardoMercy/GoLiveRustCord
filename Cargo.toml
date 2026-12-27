@@ -1,6 +1,6 @@
 [package]
 name = "golive-rustcord"
-version = "0.2.1"
+version = "0.3.0"
 edition = "2024"
 description = "Bypass do Go Live para RustCord no Windows."
 license = "GPL-3.0-or-later"

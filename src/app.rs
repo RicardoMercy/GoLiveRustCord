@@ -1549,7 +1549,7 @@ impl AppState {
                 }
                 parts.join("  ·  ")
             }
-            TunnelStatus::EconomyReleased { .. } => "Ping normal · religa sozinho se travar".into(),
+            TunnelStatus::EconomyReleased { .. } => "Ping direto · religa sozinho na próxima live".into(),
             TunnelStatus::ExternalActive { .. } => "Outro WireSock está ativo no PC".into(),
             TunnelStatus::Error(err) => err.clone(),
         }
@@ -2275,7 +2275,7 @@ impl AppState {
         // Clean toggle rows card (MTU is now auto-detected via native Win32 PMTU)
         let toggles: [(&str, bool, HitAction); 7] = [
             ("Trocar rota automaticamente se ping alto", cfg.auto_failover_on_instability, HitAction::ToggleAutoFailover),
-            ("Forçar túnel contínuo (não soltar vídeo)", cfg.economy_mode == EconomyMode::Off, HitAction::ToggleForceContinuous),
+            ("Manter túnel ligado após encerrar a live", cfg.economy_mode == EconomyMode::Off, HitAction::ToggleForceContinuous),
             ("Priorizar chave exclusiva no Automático", cfg.prefer_exclusive_route, HitAction::TogglePreferExclusive),
             ("Auto-ativar quando a stream travar em 0 kbps", cfg.auto_activate_on_block, HitAction::ToggleAutoBlock),
             ("Atalho global", cfg.hotkey_enabled, HitAction::ToggleHotkey),

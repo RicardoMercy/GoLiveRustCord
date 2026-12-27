@@ -13,6 +13,8 @@ pub const MAX_FAILOVERS_PER_WINDOW: usize = 3;
 pub const FAILOVER_WINDOW_SECS: u64 = 180;
 pub const WAITING_FOR_PEER_MAX_HOLD_SECS: u64 = 60;
 pub const STALL_FAILOVER_SECS: u64 = 12;
+pub const PLI_STORM_FAILOVER_SECS: u64 = 10;
+pub const POST_STREAM_STANDBY_DELAY_SECS: u64 = 15;
 pub const ISP_CUT_WINDOW_SECS: u64 = 60;
 pub const MAX_MIDLIVE_RECOVERIES: u32 = 2;
 pub const STANDBY_IDLE_DISMISS_SECS: u64 = 45;
@@ -147,6 +149,13 @@ pub fn evaluate_tunnel_stability(input: &StabilityInput<'_>) -> StabilityAction 
             .is_some_and(|s| input.now.saturating_duration_since(s) >= Duration::from_secs(STALL_FAILOVER_SECS))
     {
         Some("Vídeo travado sem quadros novos com VPN ativa")
+    } else if !input.telemetry.waiting_for_peer
+        && input
+            .telemetry
+            .pli_storm_since
+            .is_some_and(|s| input.now.saturating_duration_since(s) >= Duration::from_secs(PLI_STORM_FAILOVER_SECS))
+    {
+        Some("Tempestade de keyframes na Go Live (espectadores sem vídeo com VPN ativa)")
     } else {
         None
     };
@@ -187,13 +196,17 @@ pub fn evaluate_tunnel_stability(input: &StabilityInput<'_>) -> StabilityAction 
 }
 
 /// Evaluates Economy Mode release timing.
-/// Holds the VPN while RustCord 0.4.60 reports `waiting_for_peer` (no video is encoded yet).
+/// Never disconnects WireSock while a stream is active — doing so immediately kills the
+/// RustCord media socket (`stream N ended: Some("Discord stream connection lost")`).
+/// Transitions to zero-CPU standby only `POST_STREAM_STANDBY_DELAY_SECS` after the stream ends.
 pub fn evaluate_economy_release(
     now: Instant,
     tunnel_elapsed_secs: u64,
     mode: EconomyMode,
-    economy_delay_secs: u32,
+    _economy_delay_secs: u32,
     fixed_timer_secs: u32,
+    stream_seen_while_active: bool,
+    idle_since_active: Option<Instant>,
     telemetry: &RustCordTelemetry,
 ) -> EconomyDecision {
     match mode {
@@ -203,6 +216,13 @@ pub fn evaluate_economy_release(
             hold_note: None,
         },
         EconomyMode::FixedTimer => {
+            if telemetry.watch_phase != WatchPhase::Idle {
+                return EconomyDecision {
+                    release_reason: None,
+                    countdown_secs: None,
+                    hold_note: None,
+                };
+            }
             let target = fixed_timer_secs as u64;
             if tunnel_elapsed_secs >= target {
                 EconomyDecision {
@@ -220,75 +240,51 @@ pub fn evaluate_economy_release(
                 }
             }
         }
-        EconomyMode::OnVideoFlow => {
-            if telemetry.is_broadcasting && telemetry.waiting_for_peer {
-                let held = telemetry
-                    .waiting_for_peer_since
-                    .map(|t| now.saturating_duration_since(t).as_secs())
-                    .unwrap_or(0);
-                if held < WAITING_FOR_PEER_MAX_HOLD_SECS {
-                    return EconomyDecision {
-                        release_reason: None,
-                        countdown_secs: None,
-                        hold_note: Some(format!(
-                            "Aguardando 1º espectador para liberar VPN… ({held}s / {WAITING_FOR_PEER_MAX_HOLD_SECS}s)"
-                        )),
-                    };
-                }
-            }
-            if let Some(since) = telemetry.video_flowing_since {
-                let stable = now.saturating_duration_since(since).as_secs();
-                let target = economy_delay_secs as u64;
-                if stable >= target {
-                    let label = if telemetry.is_broadcasting {
-                        "sua Go Live fluindo"
+        EconomyMode::OnVideoFlow | EconomyMode::OnWatchConnected => {
+            // Never release mid-stream (prevents Discord stream socket drops and PLI storms).
+            if telemetry.watch_phase != WatchPhase::Idle {
+                let hold_note = if telemetry.is_broadcasting && telemetry.waiting_for_peer {
+                    let held = telemetry
+                        .waiting_for_peer_since
+                        .map(|t| now.saturating_duration_since(t).as_secs())
+                        .unwrap_or(0);
+                    if held < WAITING_FOR_PEER_MAX_HOLD_SECS {
+                        Some("Aguardando 1º espectador (VPN protegendo a live)…".into())
                     } else {
-                        "vídeo fluindo"
-                    };
-                    return EconomyDecision {
-                        release_reason: Some(format!(
-                            "Modo Economia: {label} ({}fps / {}kbps) — VPN liberada para ping baixo!",
-                            telemetry.last_fps, telemetry.last_kbps
-                        )),
-                        countdown_secs: None,
-                        hold_note: None,
-                    };
-                }
-                return EconomyDecision {
-                    release_reason: None,
-                    countdown_secs: Some(target - stable),
-                    hold_note: None,
+                        None
+                    }
+                } else {
+                    None
                 };
-            }
-            EconomyDecision {
-                release_reason: None,
-                countdown_secs: None,
-                hold_note: None,
-            }
-        }
-        EconomyMode::OnWatchConnected => {
-            if telemetry.is_broadcasting && telemetry.waiting_for_peer {
                 return EconomyDecision {
                     release_reason: None,
                     countdown_secs: None,
-                    hold_note: Some("Aguardando 1º espectador para liberar VPN…".into()),
+                    hold_note,
                 };
             }
-            if let Some(since) = telemetry.watch_connected_at {
-                let stable = now.saturating_duration_since(since).as_secs();
-                let target = economy_delay_secs as u64;
-                if stable >= target {
+            // Wait if user turned VPN on BEFORE opening their live.
+            if !stream_seen_while_active {
+                return EconomyDecision {
+                    release_reason: None,
+                    countdown_secs: None,
+                    hold_note: None,
+                };
+            }
+            // Only enter standby after POST_STREAM_STANDBY_DELAY_SECS continuously idle.
+            if let Some(since) = idle_since_active {
+                let idle_secs = now.saturating_duration_since(since).as_secs();
+                if idle_secs >= POST_STREAM_STANDBY_DELAY_SECS {
                     return EconomyDecision {
-                        release_reason: Some(format!(
-                            "Modo Economia: stream conectada há {stable}s — VPN liberada para ping baixo!"
-                        )),
+                        release_reason: Some(
+                            "Live encerrada — túnel em standby para ping baixo (religa sozinho na próxima live).".into(),
+                        ),
                         countdown_secs: None,
                         hold_note: None,
                     };
                 }
                 return EconomyDecision {
                     release_reason: None,
-                    countdown_secs: Some(target - stable),
+                    countdown_secs: Some(POST_STREAM_STANDBY_DELAY_SECS - idle_secs),
                     hold_note: None,
                 };
             }
@@ -302,8 +298,8 @@ pub fn evaluate_economy_release(
 }
 
 /// Evaluates whether the elevated standby supervisor should stay paused (direct BR ping),
-/// resume automatically without UAC on mid-live freeze, lock continuous when the ISP drops
-/// direct video right after release, or dismiss cleanly when the stream/RustCord ends.
+/// wake immediately when a new stream opens, resume automatically on mid-live freeze / PLI storm /
+/// involuntary stream drop, or dismiss cleanly once the user leaves the voice call.
 pub fn evaluate_standby_watch(
     now: Instant,
     standby_since: Instant,
@@ -323,9 +319,23 @@ pub fn evaluate_standby_watch(
             reason: "Túnel contínuo ativado — religando automaticamente…".into(),
         };
     }
+    // Auto-wake immediately before the WebRTC handshake of a new live / watch session completes!
+    if matches!(
+        telemetry.watch_phase,
+        WatchPhase::Requesting
+            | WatchPhase::Connecting
+            | WatchPhase::WaitingForPeer
+            | WatchPhase::Connected
+    ) {
+        return StandbyAction::ResumeTemporary {
+            reason: "Nova live detectada — religando túnel automaticamente…".into(),
+        };
+    }
     let frozen = !telemetry.waiting_for_peer
         && (telemetry.watch_phase == WatchPhase::StuckZeroKbps
-            || telemetry.video_stalled_at.is_some_and(|t| t >= standby_since));
+            || telemetry.video_stalled_at.is_some_and(|t| t >= standby_since)
+            || telemetry.pli_storm_since.is_some_and(|t| t >= standby_since)
+            || telemetry.last_stream_drop_at.is_some_and(|t| t >= standby_since));
     if frozen {
         let elapsed_standby = now.saturating_duration_since(standby_since).as_secs();
         if elapsed_standby <= ISP_CUT_WINDOW_SECS {
@@ -342,13 +352,15 @@ pub fn evaluate_standby_watch(
             };
         }
     }
+    // Keep standby armed (0% CPU, direct ping) while the user is still in a voice call!
     if telemetry.watch_phase == WatchPhase::Idle
+        && !telemetry.voice_connected
         && idle_since.is_some_and(|t| {
             now.saturating_duration_since(t) >= Duration::from_secs(STANDBY_IDLE_DISMISS_SECS)
         })
     {
         return StandbyAction::DismissStandby {
-            reason: "Stream encerrada — standby limpo automaticamente.".into(),
+            reason: "Chamada encerrada — standby limpo automaticamente.".into(),
         };
     }
     StandbyAction::HoldStandby
@@ -441,23 +453,157 @@ mod tests {
     }
 
     #[test]
-    fn economy_holds_while_waiting_for_peer_then_releases_when_flowing() {
+    fn economy_holds_during_entire_stream_and_releases_after_post_stream_idle() {
         let now = Instant::now();
         let mut tel = RustCordTelemetry::default();
         tel.is_broadcasting = true;
         tel.waiting_for_peer = true;
+        tel.watch_phase = WatchPhase::WaitingForPeer;
         tel.waiting_for_peer_since = Some(now - Duration::from_secs(12));
 
-        let d1 = evaluate_economy_release(now, 15, EconomyMode::OnVideoFlow, 5, 25, &tel);
+        let d1 = evaluate_economy_release(now, 15, EconomyMode::OnVideoFlow, 5, 25, true, None, &tel);
         assert!(d1.release_reason.is_none());
         assert!(d1.hold_note.is_some());
 
+        // Even while video is flowing smoothly, NEVER drop the VPN mid-stream!
         tel.waiting_for_peer = false;
-        tel.video_flowing_since = Some(now - Duration::from_secs(6));
+        tel.watch_phase = WatchPhase::Flowing;
+        tel.video_flowing_since = Some(now - Duration::from_secs(30));
         tel.last_fps = 60;
         tel.last_kbps = 4500;
-        let d2 = evaluate_economy_release(now, 25, EconomyMode::OnVideoFlow, 5, 25, &tel);
-        assert!(d2.release_reason.is_some());
+        let d2 = evaluate_economy_release(now, 45, EconomyMode::OnVideoFlow, 5, 25, true, None, &tel);
+        assert!(d2.release_reason.is_none());
+        assert!(d2.countdown_secs.is_none());
+
+        // After stream ends, wait POST_STREAM_STANDBY_DELAY_SECS continuously idle.
+        tel.watch_phase = WatchPhase::Idle;
+        tel.is_broadcasting = false;
+        let d3 = evaluate_economy_release(
+            now,
+            60,
+            EconomyMode::OnVideoFlow,
+            5,
+            25,
+            true,
+            Some(now - Duration::from_secs(5)),
+            &tel,
+        );
+        assert!(d3.release_reason.is_none());
+        assert_eq!(d3.countdown_secs, Some(POST_STREAM_STANDBY_DELAY_SECS - 5));
+
+        let d4 = evaluate_economy_release(
+            now,
+            75,
+            EconomyMode::OnVideoFlow,
+            5,
+            25,
+            true,
+            Some(now - Duration::from_secs(POST_STREAM_STANDBY_DELAY_SECS)),
+            &tel,
+        );
+        assert!(d4.release_reason.is_some());
+    }
+
+    #[test]
+    fn economy_does_not_release_before_any_stream_starts() {
+        let now = Instant::now();
+        let tel = RustCordTelemetry::default();
+        let d = evaluate_economy_release(
+            now,
+            120,
+            EconomyMode::OnVideoFlow,
+            5,
+            25,
+            false,
+            Some(now - Duration::from_secs(120)),
+            &tel,
+        );
+        assert!(d.release_reason.is_none());
+        assert!(d.countdown_secs.is_none());
+    }
+
+    #[test]
+    fn standby_wakes_immediately_on_new_stream_request() {
+        let now = Instant::now();
+        let standby_since = now - Duration::from_secs(120);
+        for phase in [
+            WatchPhase::Requesting,
+            WatchPhase::Connecting,
+            WatchPhase::WaitingForPeer,
+            WatchPhase::Connected,
+        ] {
+            let mut tel = RustCordTelemetry::default();
+            tel.watch_phase = phase;
+            assert!(matches!(
+                evaluate_standby_watch(now, standby_since, None, true, false, 0, &tel),
+                StandbyAction::ResumeTemporary { .. }
+            ));
+        }
+    }
+
+    #[test]
+    fn standby_wakes_on_broadcaster_pli_storm_and_stream_drop() {
+        let now = Instant::now();
+        let standby_since = now - Duration::from_secs(20);
+
+        let mut tel_pli = RustCordTelemetry::default();
+        tel_pli.watch_phase = WatchPhase::Flowing;
+        tel_pli.pli_storm_since = Some(now - Duration::from_secs(2));
+        assert!(matches!(
+            evaluate_standby_watch(now, standby_since, None, true, false, 0, &tel_pli),
+            StandbyAction::ResumeAndLock { .. }
+        ));
+
+        let mut tel_drop = RustCordTelemetry::default();
+        tel_drop.watch_phase = WatchPhase::Idle;
+        tel_drop.last_stream_drop_at = Some(now - Duration::from_secs(1));
+        assert!(matches!(
+            evaluate_standby_watch(now, standby_since, None, true, false, 0, &tel_drop),
+            StandbyAction::ResumeAndLock { .. }
+        ));
+    }
+
+    #[test]
+    fn standby_stays_ready_during_voice_call_and_dismisses_after_leaving() {
+        let now = Instant::now();
+        let standby_since = now - Duration::from_secs(180);
+        let idle_since = Some(now - Duration::from_secs(STANDBY_IDLE_DISMISS_SECS + 10));
+
+        let mut tel = RustCordTelemetry::default();
+        tel.watch_phase = WatchPhase::Idle;
+        tel.voice_connected = true;
+        assert_eq!(
+            evaluate_standby_watch(now, standby_since, idle_since, true, false, 0, &tel),
+            StandbyAction::HoldStandby
+        );
+
+        tel.voice_connected = false;
+        assert!(matches!(
+            evaluate_standby_watch(now, standby_since, idle_since, true, false, 0, &tel),
+            StandbyAction::DismissStandby { .. }
+        ));
+    }
+
+    #[test]
+    fn stability_steps_down_mtu_or_fails_over_on_broadcaster_pli_storm() {
+        let now = Instant::now();
+        let mut tel = RustCordTelemetry::default();
+        tel.watch_phase = WatchPhase::Flowing;
+        tel.is_broadcasting = true;
+        tel.pli_storm_since = Some(now - Duration::from_secs(PLI_STORM_FAILOVER_SECS));
+
+        let mut inp = base_input(now, &tel, &[]);
+        inp.active_mtu = 1380;
+        assert!(matches!(
+            evaluate_tunnel_stability(&inp),
+            StabilityAction::StepDownMtu { next_mtu: 1280, .. }
+        ));
+
+        inp.active_mtu = 1280;
+        assert!(matches!(
+            evaluate_tunnel_stability(&inp),
+            StabilityAction::AutoFailover { .. }
+        ));
     }
 
     #[test]
