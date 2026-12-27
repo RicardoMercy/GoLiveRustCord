@@ -115,6 +115,7 @@ pub enum ControllerCmd {
     PauseToStandby { reason: String },
     ResumeFromStandby { reason: String, lock_continuous: bool },
     SwitchToNextRoute { avoid_current: bool, auto_reason: Option<String> },
+    StepDownMtu { next_mtu: u16, reason: String },
     ToggleAvoidKey { key_hash: String, label: String, switch_if_active: bool },
     ClearAvoidedKeys,
     RefreshEnvironment,
@@ -573,7 +574,8 @@ fn worker_loop(
     let mut ping_silent = false;
     let mut route_cooldowns: HashMap<String, Instant> = HashMap::new();
     let mut failover_timestamps: Vec<Instant> = Vec::new();
-    let mut force_safe_mtu_1280 = false;
+    let mut session_mtu_cap: u16 = crate::ping::DEFAULT_WG_MTU;
+    let mut last_mtu_stepdown_at: Option<Instant> = None;
     let mut dismissed_alert: Option<String> = None;
     let mut last_log_revision: u64 = u64::MAX;
     let mut last_tray_sig: Option<(IconTone, &'static str, bool)> = None;
@@ -658,7 +660,8 @@ fn worker_loop(
                     logger.info("app", "Windows acordou de suspensão — invalidando caches de rede/PMTU.");
                     crate::ping::invalidate_mtu_cache();
                     crate::wg_sanitize::invalidate_discord_dns_cache();
-                    force_safe_mtu_1280 = false;
+                    session_mtu_cap = crate::ping::DEFAULT_WG_MTU;
+                    last_mtu_stepdown_at = None;
                     if active_handle.as_ref().is_some_and(|h| h.paused) {
                         if let Some(h) = active_handle.take() {
                             let _ = h.stop(&logger);
@@ -853,7 +856,7 @@ fn worker_loop(
                                     );
                                     let effective_mtu = resolve_effective_mtu(
                                         &next_route.endpoint_host,
-                                        force_safe_mtu_1280,
+                                        session_mtu_cap,
                                         Some(&cancel_connect),
                                         &logger,
                                     );
@@ -955,7 +958,7 @@ fn worker_loop(
                                             &logger,
                                             &state,
                                             &cancel_connect,
-                                            force_safe_mtu_1280,
+                                            session_mtu_cap,
                                         ) {
                                             Ok(act) => {
                                                 tailer.reset_stream_timers();
@@ -1355,7 +1358,7 @@ fn worker_loop(
                         &logger,
                         &state,
                         &cancel_connect,
-                        force_safe_mtu_1280,
+                        session_mtu_cap,
                     );
 
                     match result {
@@ -1445,12 +1448,12 @@ fn worker_loop(
                         });
                         failover_timestamps.push(now_f);
                         let reason_low = reason.to_ascii_lowercase();
-                        if !force_safe_mtu_1280
+                        if session_mtu_cap > crate::ping::SAFE_WG_MTU
                             && (failover_timestamps.len() >= 2
                                 || reason_low.contains("handshake")
                                 || reason_low.contains("travad"))
                         {
-                            force_safe_mtu_1280 = true;
+                            session_mtu_cap = crate::ping::SAFE_WG_MTU;
                             logger.info(
                                 "config",
                                 "Ativando MTU de segurança (1280) após instabilidade/falha de handshake.",
@@ -1547,7 +1550,7 @@ fn worker_loop(
                     );
                     let effective_mtu = resolve_effective_mtu(
                         &next_route.endpoint_host,
-                        force_safe_mtu_1280,
+                        session_mtu_cap,
                         Some(&cancel_connect),
                         &logger,
                     );
@@ -1652,7 +1655,7 @@ fn worker_loop(
                             &logger,
                             &state,
                             &cancel_connect,
-                            force_safe_mtu_1280,
+                            session_mtu_cap,
                         ) {
                             Ok(act) => {
                                 tailer.reset_stream_timers();
@@ -1680,6 +1683,214 @@ fn worker_loop(
                             }
                             Err(err) if err == crate::wiresock::CONNECT_CANCELLED_ERR => {
                                 logger.info("ativacao", "Troca de rota cancelada pelo usuário.");
+                                if let Ok(mut s) = state.lock() {
+                                    s.busy = false;
+                                    s.busy_message = None;
+                                    s.active_elapsed_secs = None;
+                                    s.economy_countdown_secs = None;
+                                    s.status = TunnelStatus::Inactive;
+                                    s.last_notice = None;
+                                }
+                            }
+                            Err(err) => {
+                                logger.error("ativacao", err.clone());
+                                if let Ok(mut s) = state.lock() {
+                                    s.busy = false;
+                                    s.busy_message = None;
+                                    s.active_elapsed_secs = None;
+                                    s.economy_countdown_secs = None;
+                                    s.status = TunnelStatus::Error(err.clone());
+                                    s.last_notice = Some((err, true));
+                                }
+                            }
+                        }
+                    }
+                    last_env_check = Instant::now();
+                    refresh_logs(&state, &logger);
+                    notify(&state, &mut last_tray_sig);
+                }
+                ControllerCmd::StepDownMtu { next_mtu, reason } => {
+                    if !active_handle.as_ref().is_some_and(|h| !h.paused) {
+                        continue;
+                    }
+                    let target_mtu =
+                        next_mtu.clamp(crate::ping::SAFE_WG_MTU, crate::ping::DEFAULT_WG_MTU);
+                    session_mtu_cap = session_mtu_cap.min(target_mtu);
+                    last_mtu_stepdown_at = Some(Instant::now());
+
+                    let (settings_now, routes_now, cooldowns_now, rc_opt) = {
+                        let s = state.lock().unwrap();
+                        (
+                            s.settings.clone(),
+                            s.routes.clone(),
+                            s.cooldown_route_ids.clone(),
+                            s.rustcord.clone(),
+                        )
+                    };
+                    let Some(route) = active_route_id
+                        .as_ref()
+                        .and_then(|rid| routes_now.iter().find(|r| &r.id == rid))
+                        .or_else(|| {
+                            resolve_selected_route_with_cooldown(
+                                &routes_now,
+                                &settings_now,
+                                &cooldowns_now,
+                            )
+                        })
+                        .cloned()
+                    else {
+                        continue;
+                    };
+
+                    crate::ping::record_wg_mtu_ceiling(&route.endpoint_host, target_mtu);
+                    cancel_connect.store(false, Ordering::SeqCst);
+                    if let Ok(mut s) = state.lock() {
+                        s.busy = true;
+                        s.busy_message =
+                            Some(format!("Ajustando MTU automático para {target_mtu}…"));
+                        s.status = TunnelStatus::Connecting;
+                        s.block_alert = None;
+                        s.settings.mtu = target_mtu;
+                    }
+                    notify(&state, &mut last_tray_sig);
+
+                    let allowed = format_allowed_apps(&rustcord_allowed_apps(
+                        rc_opt.as_ref().map(|r| r.exe_path.as_path()),
+                    ))
+                    .unwrap_or_else(|_| "rustcord.exe".into());
+                    let dns_res = resolve_discord_disallowed_ips_detailed(
+                        settings_now.tunnel_ipv6,
+                        settings_now.keep_gateway_direct,
+                    );
+                    let sanitized_res = sanitize_wireguard_config(
+                        &route.raw_config,
+                        &allowed,
+                        &SanitizeOptions {
+                            tunnel_ipv6: settings_now.tunnel_ipv6,
+                            mtu: Some(target_mtu),
+                            keepalive: Some(10),
+                            disallowed_ips: dns_res.cidr_list,
+                        },
+                    );
+                    let mut reload_ok = false;
+                    let mut reload_cancelled = cancel_connect.load(Ordering::Acquire);
+                    if !reload_cancelled
+                        && let (Ok(sanitized), Some(ref mut handle)) =
+                            (sanitized_res, active_handle.as_mut())
+                    {
+                        let cfg_path = wiresock_config_path(&data_dir);
+                        if fs::write(&cfg_path, sanitized.as_bytes()).is_ok() {
+                            ws_tailer.reset_for_new_session();
+                            match handle.reload_config(&logger, Some(&cancel_connect)) {
+                                Ok(_) => reload_ok = true,
+                                Err(e) if e == crate::wiresock::CONNECT_CANCELLED_ERR => {
+                                    reload_cancelled = true;
+                                }
+                                Err(e) => {
+                                    logger.warn(
+                                        "config",
+                                        format!("Recarregamento para ajuste de MTU falhou ({e}); tentando reinício completo."),
+                                    );
+                                }
+                            }
+                        }
+                    }
+
+                    if reload_cancelled {
+                        if let Some(h) = active_handle.take() {
+                            let _ = h.stop(&logger);
+                        }
+                        active_route_id = None;
+                        active_route_key_hash = None;
+                        active_route_key_label = None;
+                        active_route_is_shared = false;
+                        logger.info("ativacao", "Ajuste de MTU cancelado pelo usuário.");
+                        if let Ok(mut s) = state.lock() {
+                            s.busy = false;
+                            s.busy_message = None;
+                            s.active_elapsed_secs = None;
+                            s.economy_countdown_secs = None;
+                            s.status = TunnelStatus::Inactive;
+                            s.last_notice = None;
+                        }
+                    } else if reload_ok {
+                        tailer.reset_stream_timers();
+                        logger.info(
+                            "config",
+                            format!(
+                                "PLPMTUD passivo: MTU reduzido para {target_mtu} em {} ({}) — {reason}",
+                                route.name,
+                                route.key_badge()
+                            ),
+                        );
+                        if let Ok(mut s) = state.lock() {
+                            s.busy = false;
+                            s.busy_message = None;
+                            s.settings.mtu = target_mtu;
+                            let endpoint = route.endpoint_display();
+                            s.status = TunnelStatus::Active {
+                                route_name: route.name,
+                                endpoint,
+                                key_hash: route.key_hash,
+                                key_label: route.key_label,
+                                is_shared_key: route.is_shared_key,
+                            };
+                            s.last_notice = Some((
+                                format!("MTU ajustado automaticamente para {target_mtu} na rota atual."),
+                                false,
+                            ));
+                        }
+                    } else {
+                        if let Some(h) = active_handle.take() {
+                            let _ = h.stop(&logger);
+                        }
+                        let mut restart_settings = settings_now;
+                        restart_settings.selected_route_id = route.id.clone();
+                        ws_tailer.reset_for_new_session();
+                        cancel_connect.store(false, Ordering::SeqCst);
+                        match activate_flow(
+                            &data_dir,
+                            &restart_settings,
+                            &routes_now,
+                            &[],
+                            &logger,
+                            &state,
+                            &cancel_connect,
+                            session_mtu_cap,
+                        ) {
+                            Ok(act) => {
+                                tailer.reset_stream_timers();
+                                active_route_id = Some(act.route_id);
+                                active_route_key_hash = Some(act.key_hash.clone());
+                                active_route_key_label = Some(act.key_label.clone());
+                                active_route_is_shared = act.is_shared_key;
+                                active_handle = Some(act.handle);
+                                logger.info(
+                                    "config",
+                                    format!(
+                                        "PLPMTUD passivo: MTU reduzido para {target_mtu} em {} ({}) — {reason}",
+                                        act.route_name, act.key_label
+                                    ),
+                                );
+                                if let Ok(mut s) = state.lock() {
+                                    s.busy = false;
+                                    s.busy_message = None;
+                                    s.rustcord = Some(act.rc_info);
+                                    s.status = TunnelStatus::Active {
+                                        route_name: act.route_name,
+                                        endpoint: act.endpoint,
+                                        key_hash: act.key_hash,
+                                        key_label: act.key_label,
+                                        is_shared_key: act.is_shared_key,
+                                    };
+                                    s.last_notice = Some((
+                                        format!("MTU ajustado automaticamente para {target_mtu} na rota atual."),
+                                        false,
+                                    ));
+                                }
+                            }
+                            Err(err) if err == crate::wiresock::CONNECT_CANCELLED_ERR => {
+                                logger.info("ativacao", "Ajuste de MTU cancelado pelo usuário.");
                                 if let Ok(mut s) = state.lock() {
                                     s.busy = false;
                                     s.busy_message = None;
@@ -1879,7 +2090,7 @@ fn worker_loop(
                             );
                             let effective_mtu = resolve_effective_mtu(
                                 &route.endpoint_host,
-                                force_safe_mtu_1280,
+                                session_mtu_cap,
                                 Some(&cancel_connect),
                                 &logger,
                             );
@@ -2001,7 +2212,8 @@ fn worker_loop(
                 }
                 ControllerCmd::DeactivateTunnel { economy_reason } => {
                     if economy_reason.is_none() {
-                        force_safe_mtu_1280 = false;
+                        session_mtu_cap = crate::ping::DEFAULT_WG_MTU;
+                        last_mtu_stepdown_at = None;
                         // Remember current stream so auto-activate doesn't immediately fight a manual disconnect.
                         if tailer.telemetry.watch_phase == WatchPhase::StuckZeroKbps {
                             auto_triggered_for_stream = Some(
@@ -2066,7 +2278,8 @@ fn worker_loop(
                     }
                 }
                 ControllerCmd::RestoreNetwork => {
-                    force_safe_mtu_1280 = false;
+                    session_mtu_cap = crate::ping::DEFAULT_WG_MTU;
+                    last_mtu_stepdown_at = None;
                     crate::ping::invalidate_mtu_cache();
                     if let Some(h) = active_handle.take() {
                         active_route_id = None;
@@ -2221,6 +2434,9 @@ fn worker_loop(
                 let was_silent = std::mem::take(&mut ping_silent);
                 if !was_silent {
                     crate::ping::invalidate_mtu_cache();
+                    if active_handle.is_none() {
+                        session_mtu_cap = crate::ping::DEFAULT_WG_MTU;
+                    }
                 }
                 let prewarm_hosts: Vec<String> = if let Ok(mut s) = state.lock() {
                     s.pinging = false;
@@ -2366,7 +2582,7 @@ fn worker_loop(
             need_notify = true;
         }
 
-        let (economy_mode_now, fixed_timer_secs_now, auto_failover_now, auto_activate_now, hk_enabled_now, hk_shortcut_now, rustcord_alive, wiresock_installed) = {
+        let (economy_mode_now, fixed_timer_secs_now, auto_failover_now, auto_activate_now, hk_enabled_now, hk_shortcut_now, rustcord_alive, wiresock_installed, active_mtu_now) = {
             let s = state.lock().unwrap();
             (
                 s.settings.economy_mode,
@@ -2381,12 +2597,14 @@ fn worker_loop(
                 },
                 !s.rustcord_pids.is_empty(),
                 s.wiresock.is_some(),
+                s.settings.mtu,
             )
         };
         let mut economy_trigger: Option<String> = None;
         let mut economy_countdown = None;
         let mut economy_hold_note = None;
         let mut active_elapsed = None;
+        let mut mtu_stepdown_trigger: Option<(u16, String)> = None;
         let mut auto_failover_trigger: Option<String> = None;
         let mut emergency_release_trigger: Option<String> = None;
 
@@ -2429,9 +2647,15 @@ fn worker_loop(
                         auto_failover_enabled: auto_failover_now,
                         failover_timestamps: &failover_timestamps,
                         economy_mode: effective_eco_mode,
+                        active_mtu: active_mtu_now,
+                        last_mtu_stepdown_at,
                     });
                     match stab {
                         StabilityAction::Healthy => {}
+                        StabilityAction::StepDownMtu { next_mtu, reason } => {
+                            logger.warn("config", reason.clone());
+                            mtu_stepdown_trigger = Some((next_mtu, reason));
+                        }
                         StabilityAction::AutoFailover { reason, .. } => {
                             logger.warn("failover", reason.clone());
                             auto_failover_trigger = Some(reason);
@@ -2581,6 +2805,8 @@ fn worker_loop(
             });
         } else if let Some(cmd) = standby_trigger {
             let _ = self_tx.send(cmd);
+        } else if let Some((next_mtu, reason)) = mtu_stepdown_trigger {
+            let _ = self_tx.send(ControllerCmd::StepDownMtu { next_mtu, reason });
         } else if let Some(reason) = auto_failover_trigger {
             let _ = self_tx.send(ControllerCmd::SwitchToNextRoute {
                 avoid_current: false,
@@ -2624,14 +2850,14 @@ struct ActivatedTunnel {
 
 fn resolve_effective_mtu(
     host: &str,
-    force_safe_mtu_1280: bool,
+    session_mtu_cap: u16,
     cancel: Option<&AtomicBool>,
     logger: &AppLogger,
 ) -> u16 {
-    if force_safe_mtu_1280 {
-        return 1280;
+    if session_mtu_cap <= crate::ping::SAFE_WG_MTU {
+        return crate::ping::SAFE_WG_MTU;
     }
-    let mtu = crate::ping::discover_optimal_wg_mtu_cancellable(host, cancel);
+    let mtu = crate::ping::discover_optimal_wg_mtu_cancellable(host, cancel).min(session_mtu_cap);
     if mtu != crate::ping::DEFAULT_WG_MTU {
         logger.info(
             "config",
@@ -2650,7 +2876,7 @@ fn activate_flow(
     logger: &AppLogger,
     state: &Arc<Mutex<SharedSnapshot>>,
     cancel: &AtomicBool,
-    force_safe_mtu_1280: bool,
+    session_mtu_cap: u16,
 ) -> Result<ActivatedTunnel, String> {
     let rc = discover_rustcord(settings.manual_rustcord_path.as_deref()).ok_or_else(|| {
         "RustCord não encontrado! Clique em 'Localizar RustCord' no topo e tente novamente."
@@ -2699,7 +2925,7 @@ fn activate_flow(
     }
     let effective_mtu = resolve_effective_mtu(
         &route.endpoint_host,
-        force_safe_mtu_1280,
+        session_mtu_cap,
         Some(cancel),
         logger,
     );

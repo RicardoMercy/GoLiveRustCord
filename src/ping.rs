@@ -6,6 +6,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 pub const DEFAULT_WG_MTU: u16 = 1380;
+pub const SAFE_WG_MTU: u16 = 1280;
 const MTU_CACHE_TTL: Duration = Duration::from_secs(15 * 60);
 const DF_PROBE_TIMEOUT_MS: u32 = 700;
 static PREWARM_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
@@ -94,6 +95,31 @@ pub fn cached_wg_mtu(host: &str) -> Option<u16> {
 pub fn invalidate_mtu_cache() {
     if let Ok(mut guard) = mtu_cache().lock() {
         guard.clear();
+    }
+}
+
+/// Records an observed passive-PLPMTUD MTU ceiling for `host`.
+/// Never raises an unexpired cached entry so a confirmed lower MTU sticks for the TTL window.
+pub fn record_wg_mtu_ceiling(host: &str, mtu: u16) {
+    let key = host.trim().to_ascii_lowercase();
+    if key.is_empty() {
+        return;
+    }
+    let clamped = mtu.clamp(SAFE_WG_MTU, DEFAULT_WG_MTU);
+    if let Ok(mut guard) = mtu_cache().lock() {
+        if let Some(existing) = guard.get(&key)
+            && existing.probed_at.elapsed() < MTU_CACHE_TTL
+            && existing.mtu <= clamped
+        {
+            return;
+        }
+        guard.insert(
+            key,
+            CachedMtu {
+                mtu: clamped,
+                probed_at: Instant::now(),
+            },
+        );
     }
 }
 
@@ -395,6 +421,30 @@ mod tests {
         assert_eq!(cached_wg_mtu(test_host), Some(1280));
         invalidate_mtu_cache();
         assert_eq!(cached_wg_mtu(test_host), None);
+    }
+
+    #[test]
+    fn record_mtu_ceiling_lowers_and_never_raises_unexpired_entry() {
+        let host = "127.0.0.3";
+        invalidate_mtu_cache();
+        record_wg_mtu_ceiling(host, 1280);
+        assert_eq!(cached_wg_mtu(host), Some(1280));
+        // Never raises an unexpired lower ceiling.
+        record_wg_mtu_ceiling(host, 1360);
+        assert_eq!(cached_wg_mtu(host), Some(1280));
+        // Lowers a higher unexpired entry.
+        if let Ok(mut guard) = mtu_cache().lock() {
+            guard.insert(
+                host.to_string(),
+                CachedMtu {
+                    mtu: 1380,
+                    probed_at: Instant::now(),
+                },
+            );
+        }
+        record_wg_mtu_ceiling(host, 1280);
+        assert_eq!(cached_wg_mtu(host), Some(1280));
+        invalidate_mtu_cache();
     }
 
     #[test]
