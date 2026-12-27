@@ -1501,6 +1501,27 @@ mod imp {
         }
     }
 
+    pub fn query_process_connected_udp_ipv4(pids: &[u32]) -> Vec<Ipv4Addr> {
+        use std::os::windows::process::CommandExt;
+        if pids.is_empty() {
+            return Vec::new();
+        }
+        let sys_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+        let netstat = PathBuf::from(sys_root).join("System32").join("netstat.exe");
+        let Ok(out) = std::process::Command::new(netstat)
+            .args(["-ano", "-p", "UDP"])
+            .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+            .output()
+        else {
+            return Vec::new();
+        };
+        if !out.status.success() {
+            return Vec::new();
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        crate::win32::parse_netstat_udp_remote_ipv4(&text, pids)
+    }
+
     pub fn wait_any_handle(handles: &[isize], timeout_ms: u32) -> Option<usize> {
         use windows_sys::Win32::System::Threading::WaitForMultipleObjects;
         let ptrs: Vec<HANDLE> = handles
@@ -1832,6 +1853,55 @@ mod stub {
     pub fn query_process_command_line(_pid: u32) -> Option<String> {
         None
     }
+    pub fn query_process_connected_udp_ipv4(_pids: &[u32]) -> Vec<Ipv4Addr> {
+        Vec::new()
+    }
+}
+
+pub fn parse_netstat_udp_remote_ipv4(output: &str, pids: &[u32]) -> Vec<std::net::Ipv4Addr> {
+    if pids.is_empty() {
+        return Vec::new();
+    }
+    let mut ips = Vec::new();
+    for line in output.lines() {
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.len() < 4 || !parts[0].eq_ignore_ascii_case("UDP") {
+            continue;
+        }
+        let Ok(pid) = parts[parts.len() - 1].parse::<u32>() else {
+            continue;
+        };
+        if !pids.contains(&pid) {
+            continue;
+        }
+        let remote = parts[2];
+        if remote == "*:*" || remote.starts_with('[') || remote.matches(':').count() != 1 {
+            continue;
+        }
+        let Some((ip_str, _)) = remote.split_once(':') else {
+            continue;
+        };
+        let Ok(ip) = ip_str.parse::<std::net::Ipv4Addr>() else {
+            continue;
+        };
+        let oct = ip.octets();
+        let is_cgnat = oct[0] == 100 && (oct[1] & 0xC0) == 64;
+        if ip.is_unspecified()
+            || ip.is_loopback()
+            || ip.is_private()
+            || ip.is_link_local()
+            || ip.is_multicast()
+            || ip.is_broadcast()
+            || ip.is_documentation()
+            || is_cgnat
+        {
+            continue;
+        }
+        ips.push(ip);
+    }
+    ips.sort_unstable();
+    ips.dedup();
+    ips
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1875,5 +1945,31 @@ mod tests {
     fn queries_current_process_command_line_natively() {
         let cmd = query_process_command_line(std::process::id());
         assert!(cmd.is_some_and(|s| !s.is_empty()));
+    }
+
+    #[test]
+    fn parses_netstat_udp_remote_ipv4_filters_pid_and_non_public() {
+        let sample = "\
+Active Connections
+
+  Proto  Local Address          Foreign Address        State           PID
+  UDP    0.0.0.0:56142          104.29.153.89:19303                    33520
+  UDP    0.0.0.0:56143          104.29.153.89:19304                    33520
+  UDP    0.0.0.0:5353           *:*                                    33520
+  UDP    [::]:5353              [::]:*                                 33520
+  UDP    0.0.0.0:50000          192.168.1.1:53                         33520
+  UDP    0.0.0.0:50001          100.64.0.5:1234                        33520
+  UDP    0.0.0.0:50002          127.0.0.1:8125                         33520
+  UDP    0.0.0.0:50003          104.29.132.157:19298                   99999
+  UDP    0.0.0.0:50004          104.29.135.219:19308                   33520
+";
+        assert_eq!(
+            parse_netstat_udp_remote_ipv4(sample, &[33520]),
+            vec![
+                std::net::Ipv4Addr::new(104, 29, 135, 219),
+                std::net::Ipv4Addr::new(104, 29, 153, 89),
+            ]
+        );
+        assert!(parse_netstat_udp_remote_ipv4(sample, &[]).is_empty());
     }
 }

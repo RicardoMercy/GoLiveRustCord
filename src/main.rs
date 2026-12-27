@@ -435,6 +435,7 @@ fn run_cli_mode(args: &[String]) {
                 dns_res.resolved_count,
                 dns_res.failed_hosts.join(", ")
             ),
+            voice_direct_ips: Vec::new(),
             hotkey_paused: false,
             app_started_at: std::time::Instant::now(),
         };

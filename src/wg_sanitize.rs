@@ -547,6 +547,32 @@ pub fn resolve_discord_disallowed_ips_detailed(
     res
 }
 
+/// Merges extra IPv4 `/32` bypass entries (e.g. detected Discord voice server IP)
+/// into `#@ws:DisallowedIPs` without duplicates.
+pub fn merge_disallowed_ips(
+    base: Option<String>,
+    extra_ipv4: &[std::net::Ipv4Addr],
+) -> Option<String> {
+    let mut entries: Vec<String> = base
+        .unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .collect();
+    for ip in extra_ipv4 {
+        let cidr = format!("{ip}/32");
+        if !entries.iter().any(|e| e.eq_ignore_ascii_case(&cidr)) {
+            entries.push(cidr);
+        }
+    }
+    if entries.is_empty() {
+        None
+    } else {
+        Some(entries.join(", "))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -634,6 +660,24 @@ AllowedApps = DiscordCanary.exe
             r"C:\Apps\RustCord\rustcord.exe, rustcord.exe"
         );
         assert!(format_allowed_apps(&["bad,path.exe".to_string()]).is_err());
+    }
+
+    #[test]
+    fn merges_extra_voice_ips_into_disallowed_ips_without_duplicates() {
+        let base = Some("162.159.133.234/32, 35.186.224.24/32".to_string());
+        let extra = [
+            std::net::Ipv4Addr::new(104, 29, 153, 89),
+            std::net::Ipv4Addr::new(162, 159, 133, 234),
+        ];
+        assert_eq!(
+            merge_disallowed_ips(base, &extra),
+            Some("162.159.133.234/32, 35.186.224.24/32, 104.29.153.89/32".to_string())
+        );
+        assert_eq!(merge_disallowed_ips(None, &[]), None);
+        assert_eq!(
+            merge_disallowed_ips(None, &[std::net::Ipv4Addr::new(104, 29, 153, 89)]),
+            Some("104.29.153.89/32".to_string())
+        );
     }
 
     #[test]
