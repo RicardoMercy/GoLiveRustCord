@@ -327,8 +327,9 @@ pub fn build_diagnostic_report_from_snapshot(s: &SharedSnapshot) -> String {
         s.cooldown_route_ids.join(", ")
     ));
     report.push_str(&format!(
-        "opcoes: auto_failover={} ipv6={} mtu={} keep_gateway_direct={} reiniciar_rustcord={} economia={:?} delay={}s timer_fixo={}s\n",
+        "opcoes: auto_failover={} auto_live={} ipv6={} mtu={} keep_gateway_direct={} reiniciar_rustcord={} economia={:?} delay={}s timer_fixo={}s\n",
         s.settings.auto_failover_on_instability,
+        s.settings.auto_activate_on_block,
         s.settings.tunnel_ipv6,
         s.settings.mtu,
         s.settings.keep_gateway_direct,
@@ -638,8 +639,12 @@ fn worker_loop(
             let s = state.lock().unwrap();
             let active_running = active_handle.as_ref().is_some_and(|h| !h.paused);
             let in_standby = active_handle.as_ref().is_some_and(|h| h.paused);
-            if in_standby {
-                // Fast standby poll so new streams wake the tunnel before WebRTC handshake completes!
+            let auto_live_in_call = active_handle.is_none()
+                && !s.rustcord_pids.is_empty()
+                && s.settings.auto_activate_on_block
+                && tailer.telemetry.voice_connected;
+            if in_standby || auto_live_in_call {
+                // Fast poll during standby or voice call so zero-click autopilot wakes before WebRTC completes!
                 Duration::from_millis(200)
             } else if active_running || s.busy || s.pinging {
                 Duration::from_millis(500)
@@ -2231,7 +2236,7 @@ fn worker_loop(
                         session_mtu_cap = crate::ping::DEFAULT_WG_MTU;
                         last_mtu_stepdown_at = None;
                         // Remember current stream so auto-activate doesn't immediately fight a manual disconnect.
-                        if tailer.telemetry.watch_phase == WatchPhase::StuckZeroKbps
+                        if tailer.telemetry.watch_phase != WatchPhase::Idle
                             || tailer.telemetry.pli_storm_since.is_some()
                         {
                             auto_triggered_for_stream = Some(
@@ -2239,6 +2244,7 @@ fn worker_loop(
                                     .telemetry
                                     .last_stream_key
                                     .clone()
+                                    .or_else(|| tailer.telemetry.active_stream_id.clone())
                                     .unwrap_or_else(|| "default".into()),
                             );
                         }
@@ -2789,42 +2795,59 @@ fn worker_loop(
             } else {
                 format!("Perda de pacotes na rota atual ({conc} ocultados / ~{pct}%).")
             });
-        } else if active_handle.is_none()
-            && rustcord_alive
-            && (tailer.telemetry.watch_phase == WatchPhase::StuckZeroKbps
-                || tailer.telemetry.pli_storm_since.is_some())
-        {
-            let hk_hint = if hk_enabled_now && !hk_shortcut_now.is_empty() {
-                format!(" ou pressione {hk_shortcut_now}")
-            } else {
-                String::new()
-            };
-            block_alert = Some(if tailer.telemetry.pli_storm_since.is_some() {
-                let delta = tailer.telemetry.keyframe_request_delta;
-                format!(
-                    "Go Live sem vídeo para espectadores (tempestade de keyframes +{delta}/10s). Clique no botão principal para ativar o túnel{hk_hint}."
-                )
-            } else {
-                format!(
-                    "Stream travada em 0x0 / 0fps / 0kbps (provável bloqueio da operadora). Clique no botão principal para ativar o túnel{hk_hint}."
-                )
-            });
-            if auto_activate_now && wiresock_installed {
-                let sk = tailer
+        } else if active_handle.is_none() && rustcord_alive {
+            let fresh_stream_starting = matches!(
+                tailer.telemetry.watch_phase,
+                WatchPhase::Requesting | WatchPhase::Connecting | WatchPhase::WaitingForPeer
+            ) && tailer
+                .telemetry
+                .stream_started_live_at
+                .is_some_and(|t| t.elapsed() < Duration::from_secs(15));
+            let stream_key_id = || {
+                tailer
                     .telemetry
                     .last_stream_key
                     .clone()
-                    .unwrap_or_else(|| "default".into());
+                    .or_else(|| tailer.telemetry.active_stream_id.clone())
+                    .unwrap_or_else(|| "default".into())
+            };
+            if auto_activate_now && wiresock_installed && fresh_stream_starting {
+                let sk = stream_key_id();
                 if auto_triggered_for_stream.as_deref() != Some(sk.as_str()) {
                     auto_triggered_for_stream = Some(sk);
-                    logger.warn("deteccao", "Stream travada/sem vídeo detectada — auto-ativando túnel!");
+                    logger.info("deteccao", "Piloto automático: nova live detectada — ativando túnel!");
                     let _ = self_tx.send(ControllerCmd::ActivateTunnel);
                 }
+            } else if tailer.telemetry.watch_phase == WatchPhase::StuckZeroKbps
+                || tailer.telemetry.pli_storm_since.is_some()
+            {
+                let hk_hint = if hk_enabled_now && !hk_shortcut_now.is_empty() {
+                    format!(" ou pressione {hk_shortcut_now}")
+                } else {
+                    String::new()
+                };
+                block_alert = Some(if tailer.telemetry.pli_storm_since.is_some() {
+                    let delta = tailer.telemetry.keyframe_request_delta;
+                    format!(
+                        "Go Live sem vídeo para espectadores (tempestade de keyframes +{delta}/10s). Clique no botão principal para ativar o túnel{hk_hint}."
+                    )
+                } else {
+                    format!(
+                        "Stream travada em 0x0 / 0fps / 0kbps (provável bloqueio da operadora). Clique no botão principal para ativar o túnel{hk_hint}."
+                    )
+                });
+                if auto_activate_now && wiresock_installed {
+                    let sk = stream_key_id();
+                    if auto_triggered_for_stream.as_deref() != Some(sk.as_str()) {
+                        auto_triggered_for_stream = Some(sk);
+                        logger.warn("deteccao", "Stream travada/sem vídeo detectada — auto-ativando túnel!");
+                        let _ = self_tx.send(ControllerCmd::ActivateTunnel);
+                    }
+                }
+            } else if tailer.telemetry.watch_phase == WatchPhase::Idle {
+                auto_triggered_for_stream = None;
             }
-        } else if matches!(tailer.telemetry.watch_phase, WatchPhase::Idle)
-            || (tailer.telemetry.watch_phase == WatchPhase::Flowing
-                && tailer.telemetry.pli_storm_since.is_none())
-        {
+        } else if tailer.telemetry.watch_phase == WatchPhase::Idle {
             auto_triggered_for_stream = None;
         }
 

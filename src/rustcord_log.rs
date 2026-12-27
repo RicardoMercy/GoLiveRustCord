@@ -65,6 +65,8 @@ pub struct RustCordTelemetry {
     pub pli_storm_since: Option<Instant>,
     pub last_stream_drop_reason: Option<String>,
     pub last_stream_drop_at: Option<Instant>,
+    pub peak_stream_kbps: u32,
+    pub stream_started_live_at: Option<Instant>,
     pub watch_connected_at: Option<Instant>,
     pub waiting_for_peer_since: Option<Instant>,
     pub video_flowing_since: Option<Instant>,
@@ -117,6 +119,8 @@ impl Default for RustCordTelemetry {
             pli_storm_since: None,
             last_stream_drop_reason: None,
             last_stream_drop_at: None,
+            peak_stream_kbps: 0,
+            stream_started_live_at: None,
             watch_connected_at: None,
             waiting_for_peer_since: None,
             video_flowing_since: None,
@@ -274,6 +278,10 @@ impl RustCordLogTailer {
                 events.push(ev);
             }
         }
+        // Never let an old stream from the initial log backfill trigger zero-click auto-activate!
+        if !was_initialized {
+            self.telemetry.stream_started_live_at = None;
+        }
         (events, !was_initialized)
     }
 
@@ -291,6 +299,8 @@ impl RustCordLogTailer {
         self.telemetry.pli_storm_since = None;
         self.telemetry.last_stream_drop_reason = None;
         self.telemetry.last_stream_drop_at = None;
+        self.telemetry.peak_stream_kbps = 0;
+        self.telemetry.stream_started_live_at = None;
         self.telemetry.voice_timed_out = false;
         self.telemetry.voice_health_at = None;
         self.telemetry.voice_disconnect_times.clear();
@@ -327,6 +337,8 @@ impl RustCordLogTailer {
         self.telemetry.pli_storm_since = None;
         self.telemetry.last_stream_drop_reason = None;
         self.telemetry.last_stream_drop_at = None;
+        self.telemetry.peak_stream_kbps = 0;
+        self.telemetry.stream_started_live_at = None;
         self.telemetry.watch_connected_at = None;
         self.telemetry.waiting_for_peer_since = None;
         self.telemetry.video_flowing_since = None;
@@ -493,6 +505,8 @@ impl RustCordLogTailer {
                 self.telemetry.keyframe_request_delta = 0;
                 self.telemetry.consecutive_pli_storm_ticks = 0;
                 self.telemetry.pli_storm_since = None;
+                self.telemetry.peak_stream_kbps = 0;
+                self.telemetry.stream_started_live_at = Some(now);
                 self.telemetry.last_event_summary = "Solicitando transmissão…".to_string();
             }
             ParsedLogEvent::WatchConnecting(stream_id) => {
@@ -505,6 +519,8 @@ impl RustCordLogTailer {
                 self.telemetry.keyframe_request_delta = 0;
                 self.telemetry.consecutive_pli_storm_ticks = 0;
                 self.telemetry.pli_storm_since = None;
+                self.telemetry.peak_stream_kbps = 0;
+                self.telemetry.stream_started_live_at = Some(now);
                 self.telemetry.last_event_summary = "Conectando na transmissão…".to_string();
             }
             ParsedLogEvent::WatchWaitingForPeer(stream_id) => {
@@ -517,6 +533,7 @@ impl RustCordLogTailer {
                 if self.telemetry.waiting_for_peer_since.is_none() {
                     self.telemetry.waiting_for_peer_since = Some(now);
                 }
+                self.telemetry.stream_started_live_at = Some(now);
                 self.telemetry.last_event_summary =
                     "Aguardando outro participante na stream…".to_string();
             }
@@ -551,6 +568,8 @@ impl RustCordLogTailer {
                 self.telemetry.keyframe_request_delta = 0;
                 self.telemetry.consecutive_pli_storm_ticks = 0;
                 self.telemetry.pli_storm_since = None;
+                self.telemetry.peak_stream_kbps = 0;
+                self.telemetry.stream_started_live_at = Some(now);
                 self.telemetry.last_event_summary = "Iniciando sua Go Live…".to_string();
             }
             ParsedLogEvent::GoLiveConnecting(stream_id) => {
@@ -563,6 +582,8 @@ impl RustCordLogTailer {
                 self.telemetry.keyframe_request_delta = 0;
                 self.telemetry.consecutive_pli_storm_ticks = 0;
                 self.telemetry.pli_storm_since = None;
+                self.telemetry.peak_stream_kbps = 0;
+                self.telemetry.stream_started_live_at = Some(now);
                 self.telemetry.last_event_summary = "Conectando sua Go Live…".to_string();
             }
             ParsedLogEvent::GoLiveWaitingForPeer(stream_id) => {
@@ -577,6 +598,7 @@ impl RustCordLogTailer {
                 }
                 self.telemetry.video_flowing_since = None;
                 self.telemetry.stuck_since = None;
+                self.telemetry.stream_started_live_at = Some(now);
                 self.telemetry.last_event_summary =
                     "Sua Go Live pronta — aguardando 1º espectador…".to_string();
             }
@@ -633,6 +655,7 @@ impl RustCordLogTailer {
                 self.telemetry.last_resolution = Some(resolution.clone());
                 self.telemetry.last_fps = *fps;
                 self.telemetry.last_kbps = *kbps;
+                self.telemetry.peak_stream_kbps = self.telemetry.peak_stream_kbps.max(*kbps);
 
                 if *waiting_for_peer {
                     self.telemetry.watch_phase = WatchPhase::WaitingForPeer;
@@ -653,23 +676,27 @@ impl RustCordLogTailer {
                     if self.telemetry.video_flowing_since.is_none() {
                         self.telemetry.video_flowing_since = Some(now);
                     }
-                    if delta >= 8 {
+                    let congestion_collapse =
+                        self.telemetry.peak_stream_kbps >= 1500 && *kbps <= 800 && delta >= 4;
+                    if delta >= 7 || congestion_collapse {
                         self.telemetry.consecutive_pli_storm_ticks =
                             self.telemetry.consecutive_pli_storm_ticks.saturating_add(1);
                         self.telemetry.pli_storm_since.get_or_insert(now);
-                    } else if delta >= 5 {
+                    } else if delta >= 4 {
                         self.telemetry.consecutive_pli_storm_ticks =
                             self.telemetry.consecutive_pli_storm_ticks.saturating_add(1);
                         if self.telemetry.consecutive_pli_storm_ticks >= 2 {
                             self.telemetry.pli_storm_since.get_or_insert(now);
                         }
-                    } else if delta <= 2 {
+                    } else if delta <= 1
+                        && (*kbps >= 1200 || self.telemetry.peak_stream_kbps < 1500)
+                    {
                         self.telemetry.consecutive_pli_storm_ticks = 0;
                         self.telemetry.pli_storm_since = None;
                     }
                     if self.telemetry.pli_storm_since.is_some() {
                         self.telemetry.last_event_summary = format!(
-                            "Go Live sem vídeo para espectadores (tempestade de keyframes: +{delta}/10s)"
+                            "Go Live congestionada (keyframes +{delta}/10s, {kbps}kbps)"
                         );
                     } else {
                         self.telemetry.last_event_summary =
@@ -698,10 +725,11 @@ impl RustCordLogTailer {
                 self.telemetry.last_resolution = Some(resolution.clone());
                 self.telemetry.last_fps = *fps;
                 self.telemetry.last_kbps = *kbps;
+                self.telemetry.peak_stream_kbps = self.telemetry.peak_stream_kbps.max(*kbps);
                 self.telemetry.last_dropped = *dropped;
                 self.telemetry.last_keyframe_requests = *keyframe_requests;
 
-                if *kbps > 0 || *fps > 0 {
+                if *fps >= 5 && *kbps > 0 {
                     self.telemetry.watch_phase = WatchPhase::Flowing;
                     self.telemetry.stuck_since = None;
                     self.telemetry.video_stalled_at = None;
@@ -710,21 +738,30 @@ impl RustCordLogTailer {
                     }
                     self.telemetry.last_event_summary =
                         format!("Stream OK: {codec} {resolution} {fps}fps {kbps}kbps");
-                } else if *keyframe_requests >= 9 {
+                } else if *fps == 0 && *keyframe_requests >= 9 {
                     self.telemetry.watch_phase = WatchPhase::StuckZeroKbps;
                     self.telemetry.video_flowing_since = None;
                     if self.telemetry.stuck_since.is_none() {
                         self.telemetry.stuck_since = Some(now);
                     }
                     self.telemetry.last_event_summary = format!(
-                        "Stream travada: {codec} {resolution} 0fps 0kbps ({keyframe_requests} keyframes pedidos)"
+                        "Stream travada: {codec} {resolution} {fps}fps {kbps}kbps ({keyframe_requests} keyframes pedidos)"
                     );
                 }
             }
             ParsedLogEvent::GoLiveReceiveHealth { complete, incomplete, lost, waited_keyframe } => {
-                if *complete > 0 {
+                if *complete > 0 && *incomplete == 0 && *lost < 10 {
                     self.telemetry.video_stalled_at = None;
-                } else if *incomplete > 0 || *lost > 0 {
+                } else if *lost >= 80
+                    || (*incomplete >= 25 && *incomplete * 3 >= (*complete).max(1))
+                {
+                    if self.telemetry.video_stalled_at.is_none() {
+                        self.telemetry.video_stalled_at = Some(now);
+                    }
+                    self.telemetry.last_video_stall_detail = Some(format!(
+                        "{complete} completas, {incomplete} incompletas, {lost} perdidos, {waited_keyframe} esperando keyframe"
+                    ));
+                } else if *complete == 0 && (*incomplete > 0 || *lost > 0) {
                     self.telemetry.last_video_stall_detail = Some(format!(
                         "0 completas, {incomplete} incompletas, {lost} perdidos, {waited_keyframe} esperando keyframe"
                     ));
@@ -782,6 +819,8 @@ impl RustCordLogTailer {
                     self.telemetry.keyframe_request_delta = 0;
                     self.telemetry.consecutive_pli_storm_ticks = 0;
                     self.telemetry.pli_storm_since = None;
+                    self.telemetry.peak_stream_kbps = 0;
+                    self.telemetry.stream_started_live_at = None;
                     self.telemetry.last_stream_key = None;
                 }
             }
@@ -803,6 +842,8 @@ impl RustCordLogTailer {
                 self.telemetry.keyframe_request_delta = 0;
                 self.telemetry.consecutive_pli_storm_ticks = 0;
                 self.telemetry.pli_storm_since = None;
+                self.telemetry.peak_stream_kbps = 0;
+                self.telemetry.stream_started_live_at = None;
                 self.telemetry.last_stream_key = None;
                 self.telemetry.last_event_summary = "Transmissão encerrada".to_string();
             }
@@ -1418,5 +1459,80 @@ mod tests {
             now,
         );
         assert!(tailer.telemetry.voice_connected);
+    }
+
+    #[test]
+    fn detects_broadcaster_congestion_collapse_and_ignores_brief_low_kbps_dip() {
+        let mut tailer = RustCordLogTailer::new();
+        let now = Instant::now();
+        tailer.apply_event(&ParsedLogEvent::GoLiveLive(Some("13".into())), now);
+        let stat = |kbps, kf| ParsedLogEvent::GoLiveStats {
+            codec: "H264".into(),
+            resolution: "1920x1080".into(),
+            fps: 27,
+            kbps,
+            dropped: 350,
+            keyframe_requests: kf,
+            waiting_for_peer: false,
+        };
+        // Exact real-world sequence from message(4).txt: 3896 -> 1334 (+7) -> 363 (+4)
+        tailer.apply_event(&stat(3896, 1), now);
+        assert!(tailer.telemetry.pli_storm_since.is_none());
+        tailer.apply_event(&stat(1334, 8), now);
+        assert!(tailer.telemetry.pli_storm_since.is_some());
+        tailer.apply_event(&stat(363, 12), now);
+        assert!(tailer.telemetry.pli_storm_since.is_some());
+        // Low bitrate with small delta (413 kbps, +1) must NOT clear congestion alarm prematurely.
+        tailer.apply_event(&stat(413, 13), now);
+        assert!(tailer.telemetry.pli_storm_since.is_some());
+        // Real recovery (>= 1200 kbps, delta <= 1) clears it cleanly.
+        tailer.apply_event(&stat(3200, 13), now);
+        assert!(tailer.telemetry.pli_storm_since.is_none());
+    }
+
+    #[test]
+    fn watch_stats_0fps_with_nonzero_kbps_and_high_loss_keep_stall() {
+        let mut tailer = RustCordLogTailer::new();
+        let now = Instant::now();
+        tailer.apply_event(&ParsedLogEvent::WatchConnected(Some("12".into())), now);
+        tailer.apply_event(
+            &ParsedLogEvent::WatchStats {
+                codec: "H264".into(),
+                resolution: "1920x1080".into(),
+                fps: 30,
+                kbps: 4000,
+                dropped: 0,
+                keyframe_requests: 1,
+            },
+            now,
+        );
+        assert_eq!(tailer.telemetry.watch_phase, WatchPhase::Flowing);
+
+        // Viewer gets severe packet loss (from real rustcord.log): 152 complete, 97 incomplete, 307 lost.
+        tailer.apply_event(
+            &ParsedLogEvent::GoLiveReceiveHealth {
+                complete: 152,
+                incomplete: 97,
+                lost: 307,
+                waited_keyframe: 132,
+            },
+            now,
+        );
+        assert!(tailer.telemetry.video_stalled_at.is_some());
+
+        // 0fps with 150kbps and kf=20 must mark StuckZeroKbps and keep video_stalled_at!
+        tailer.apply_event(
+            &ParsedLogEvent::WatchStats {
+                codec: "H264".into(),
+                resolution: "1920x1080".into(),
+                fps: 0,
+                kbps: 150,
+                dropped: 299,
+                keyframe_requests: 20,
+            },
+            now,
+        );
+        assert_eq!(tailer.telemetry.watch_phase, WatchPhase::StuckZeroKbps);
+        assert!(tailer.telemetry.video_stalled_at.is_some());
     }
 }

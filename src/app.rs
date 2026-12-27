@@ -2277,7 +2277,7 @@ impl AppState {
             ("Trocar rota automaticamente se ping alto", cfg.auto_failover_on_instability, HitAction::ToggleAutoFailover),
             ("Manter túnel ligado após encerrar a live", cfg.economy_mode == EconomyMode::Off, HitAction::ToggleForceContinuous),
             ("Priorizar chave exclusiva no Automático", cfg.prefer_exclusive_route, HitAction::TogglePreferExclusive),
-            ("Auto-ativar quando a stream travar em 0 kbps", cfg.auto_activate_on_block, HitAction::ToggleAutoBlock),
+            ("Ativar automaticamente ao abrir ou assistir live", cfg.auto_activate_on_block, HitAction::ToggleAutoBlock),
             ("Atalho global", cfg.hotkey_enabled, HitAction::ToggleHotkey),
             ("Fechar minimiza na bandeja", cfg.minimize_to_tray_on_close, HitAction::ToggleMinimizeToTray),
             ("Iniciar com o Windows", cfg.start_with_windows, HitAction::ToggleStartWithWindows),

@@ -13,7 +13,7 @@ pub const MAX_FAILOVERS_PER_WINDOW: usize = 3;
 pub const FAILOVER_WINDOW_SECS: u64 = 180;
 pub const WAITING_FOR_PEER_MAX_HOLD_SECS: u64 = 60;
 pub const STALL_FAILOVER_SECS: u64 = 12;
-pub const PLI_STORM_FAILOVER_SECS: u64 = 10;
+pub const PLI_STORM_FAILOVER_SECS: u64 = 8;
 pub const POST_STREAM_STANDBY_DELAY_SECS: u64 = 15;
 pub const ISP_CUT_WINDOW_SECS: u64 = 60;
 pub const MAX_MIDLIVE_RECOVERIES: u32 = 2;
@@ -160,7 +160,12 @@ pub fn evaluate_tunnel_stability(input: &StabilityInput<'_>) -> StabilityAction 
         None
     };
     if let Some(reason) = stall_reason {
-        if input.active_mtu > crate::ping::SAFE_WG_MTU {
+        let already_flowed_well = input.telemetry.peak_stream_kbps >= 1500
+            && input
+                .telemetry
+                .video_flowing_since
+                .is_some_and(|t| input.now.saturating_duration_since(t) >= Duration::from_secs(30));
+        if input.active_mtu > crate::ping::SAFE_WG_MTU && !already_flowed_well {
             return StabilityAction::StepDownMtu {
                 next_mtu: crate::ping::SAFE_WG_MTU,
                 reason: "Vídeo travado com handshake ativo (possível bloqueio UDP de MTU) — ajustando MTU para 1280…".into(),
@@ -600,6 +605,24 @@ mod tests {
         ));
 
         inp.active_mtu = 1280;
+        assert!(matches!(
+            evaluate_tunnel_stability(&inp),
+            StabilityAction::AutoFailover { .. }
+        ));
+    }
+
+    #[test]
+    fn skips_mtu_stepdown_and_fails_over_when_route_congests_after_flowing_well() {
+        let now = Instant::now();
+        let mut tel = RustCordTelemetry::default();
+        tel.watch_phase = WatchPhase::Flowing;
+        tel.is_broadcasting = true;
+        tel.peak_stream_kbps = 3896;
+        tel.video_flowing_since = Some(now - Duration::from_secs(180));
+        tel.pli_storm_since = Some(now - Duration::from_secs(PLI_STORM_FAILOVER_SECS));
+
+        let mut inp = base_input(now, &tel, &[]);
+        inp.active_mtu = 1380;
         assert!(matches!(
             evaluate_tunnel_stability(&inp),
             StabilityAction::AutoFailover { .. }
