@@ -760,6 +760,14 @@ impl ActiveTunnelHandle {
         while Instant::now() < deadline {
             if let Ok(raw) = fs::read_to_string(&stop_result) {
                 if raw.contains("\"stopped\":true") {
+                    if self.via_service {
+                        let svc_wait = Instant::now();
+                        while svc_wait.elapsed() < Duration::from_millis(600)
+                            && win32::is_service_running_fast(win32::TUNNEL_SERVICE_NAME)
+                        {
+                            std::thread::sleep(Duration::from_millis(30));
+                        }
+                    }
                     logger.info("wiresock", "Túnel parado pelo supervisor Rust (sem pedir permissão).");
                     self.cleanup_files();
                     return Ok(());
@@ -969,7 +977,12 @@ pub fn start_wiresock_supervised(
     logger: &AppLogger,
     cancel: &std::sync::atomic::AtomicBool,
 ) -> Result<ActiveTunnelHandle, String> {
-    let ownership = inspect_wiresock_ownership(config_path, None);
+    let mut ownership = inspect_wiresock_ownership(config_path, None);
+    if ownership.active && !ownership.owned {
+        // Brief retry in case our own SYSTEM wiresock-client.exe from a just-stopped session is still exiting.
+        std::thread::sleep(Duration::from_millis(300));
+        ownership = inspect_wiresock_ownership(config_path, None);
+    }
     if ownership.active && !ownership.owned {
         let who = ownership
             .description
@@ -1542,6 +1555,10 @@ fn run_supervisor_inner(
         return;
     }
 
+    let gui_handle = win32::open_process_wait_handle(gui_pid);
+    // Create dir_watch BEFORE signaling DIRECT_RUNNING so immediate pause/reload/stop commands never sleep 3s.
+    let dir_watch = stop_flag.parent().and_then(win32::watch_dir_changes);
+
     let ws_pid = child.as_ref().map(|c| c.id()).unwrap_or(0);
     let sup_pid = std::process::id();
     write_atomic(
@@ -1549,29 +1566,58 @@ fn run_supervisor_inner(
         &format!("0\nDIRECT_RUNNING: pid={ws_pid} supervisor={sup_pid}"),
     );
 
-    let gui_handle = win32::open_process_wait_handle(gui_pid);
-    let dir_watch = stop_flag.parent().and_then(win32::watch_dir_changes);
     let mut tunnel_gone = false;
 
     loop {
-        if let Some(dw) = dir_watch {
-            let handles = [gui_handle.unwrap_or(0), dw];
-            let _ = win32::wait_any_handle(&handles, 3000);
-            let _ = win32::reset_dir_watch(dw);
-            if let Some(h) = gui_handle
-                && win32::is_handle_signaled(h)
-            {
-                break;
-            }
-        } else if let Some(h) = gui_handle {
-            let _ = win32::wait_any_handle(&[h], 500);
-            if win32::is_handle_signaled(h) {
-                break;
-            }
-        } else {
-            std::thread::sleep(Duration::from_millis(500));
-            if gui_pid != 0 && !win32::is_pid_running(gui_pid) {
-                break;
+        if stop_flag.exists()
+            || ext_stop.is_some_and(|f| f.load(std::sync::atomic::Ordering::Acquire))
+        {
+            break;
+        }
+        if let Some(h) = gui_handle
+            && win32::is_handle_signaled(h)
+        {
+            break;
+        }
+        if let Some(ref mut c) = child
+            && let Ok(Some(_)) = c.try_wait()
+        {
+            child = None;
+            tunnel_gone = true;
+            break;
+        }
+
+        if !cmd_flag.exists() {
+            #[cfg(windows)]
+            let child_raw: isize = child
+                .as_ref()
+                .map(|c| std::os::windows::io::AsRawHandle::as_raw_handle(c) as isize)
+                .unwrap_or(0);
+            #[cfg(not(windows))]
+            let child_raw: isize = 0;
+
+            if let Some(dw) = dir_watch {
+                let handles = [gui_handle.unwrap_or(0), child_raw, dw];
+                let _ = win32::wait_any_handle(&handles, 3000);
+                let _ = win32::reset_dir_watch(dw);
+                if let Some(h) = gui_handle
+                    && win32::is_handle_signaled(h)
+                {
+                    break;
+                }
+            } else if gui_handle.is_some() || child_raw != 0 {
+                let handles = [gui_handle.unwrap_or(0), child_raw];
+                let _ = win32::wait_any_handle(&handles, 500);
+                if let Some(h) = gui_handle
+                    && win32::is_handle_signaled(h)
+                {
+                    break;
+                }
+            } else {
+                std::thread::sleep(Duration::from_millis(500));
+                if gui_pid != 0 && !win32::is_pid_running(gui_pid) {
+                    break;
+                }
             }
         }
 

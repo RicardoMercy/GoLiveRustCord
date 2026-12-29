@@ -135,6 +135,7 @@ pub fn run_tray_host(start_minimized: bool, post_update: bool) -> bool {
         ) as isize
     };
     win32::allow_dark_mode_for_window(ipc_hwnd);
+    win32::allow_uipi_window_messages(ipc_hwnd, &[WM_QUIT_APP, WM_SHOW_MAIN_WINDOW]);
 
     let ui_connected = Arc::new(AtomicBool::new(false));
     let ipc_server_slot: Arc<Mutex<Option<Arc<IpcServer>>>> = Arc::new(Mutex::new(None));

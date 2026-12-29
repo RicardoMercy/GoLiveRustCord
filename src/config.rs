@@ -566,6 +566,13 @@ fn builtin_zero_conta_specs() -> &'static [(
 const NEAR_FAST_WINDOW_MS: u32 = 45;
 
 fn unique_key_representatives<'a>(routes: &[&'a RouteProfile]) -> Vec<&'a RouteProfile> {
+    unique_key_representatives_with_cooldown(routes, &[])
+}
+
+fn unique_key_representatives_with_cooldown<'a>(
+    routes: &[&'a RouteProfile],
+    cooldown_ids: &[String],
+) -> Vec<&'a RouteProfile> {
     let mut by_key: HashMap<String, &'a RouteProfile> = HashMap::new();
     for &r in routes {
         let map_key = if r.key_hash.is_empty() {
@@ -573,12 +580,16 @@ fn unique_key_representatives<'a>(routes: &[&'a RouteProfile]) -> Vec<&'a RouteP
         } else {
             r.key_hash.to_ascii_lowercase()
         };
+        let rank = |p: &'a RouteProfile| {
+            let cooling = cooldown_ids.iter().any(|c| c == &p.id) as u8;
+            (cooling, route_rank_tuple(p))
+        };
         match by_key.get(&map_key) {
             None => {
                 by_key.insert(map_key, r);
             }
             Some(&existing) => {
-                if route_rank_tuple(r) < route_rank_tuple(existing) {
+                if rank(r) < rank(existing) {
                     by_key.insert(map_key, r);
                 }
             }
@@ -746,7 +757,7 @@ pub fn pick_next_route_with_cooldown<'a>(
         healthy_refs
     };
 
-    let reps = unique_key_representatives(&base);
+    let reps = unique_key_representatives_with_cooldown(&base, cooldown_ids);
     if reps.is_empty() {
         return None;
     }
@@ -889,6 +900,20 @@ mod tests {
         let routes = [r1, r2, r3];
         let next = pick_next_route_with_cooldown(&routes, "k1", &[], &["r2".into()]).unwrap();
         assert_eq!(next.id, "r3");
+    }
+
+    #[test]
+    fn pick_next_route_prefers_free_sibling_sharing_same_key_over_cooldown() {
+        let mut cur = mk_route("cur", "k0", "Chave #0", true, Some(100), true, Some(0));
+        cur.endpoint_host = "195.86.56.193".into();
+        let mut sib_cool = mk_route("sib-cool", "k1", "Chave #1", true, Some(90), true, Some(0));
+        sib_cool.endpoint_host = "194.180.34.4".into();
+        let mut sib_free = mk_route("sib-free", "k1", "Chave #1", true, Some(115), true, Some(0));
+        sib_free.endpoint_host = "194.180.34.9".into();
+
+        let routes = [cur, sib_cool, sib_free];
+        let next = pick_next_route_with_cooldown(&routes, "k0", &[], &["sib-cool".into()]).unwrap();
+        assert_eq!(next.id, "sib-free");
     }
 
     #[test]

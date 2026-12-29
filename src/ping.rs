@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 pub const DEFAULT_WG_MTU: u16 = 1380;
 pub const SAFE_WG_MTU: u16 = 1280;
 const MTU_CACHE_TTL: Duration = Duration::from_secs(15 * 60);
+const MTU_STALE_TTL: Duration = Duration::from_secs(6 * 60 * 60);
 const DF_PROBE_TIMEOUT_MS: u32 = 700;
 static PREWARM_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 
@@ -177,6 +178,23 @@ fn select_mtu_from_probes(probe_mtu: impl FnMut(u16) -> IcmpDfProbe) -> u16 {
 /// Automatically discovers the safest WireGuard inner MTU (1380 / 1360 / 1280) for `host`
 /// using local NIC MTU upper bound + native Win32 Don't-Fragment ICMP probes (`iphlpapi.dll`),
 /// cached per host for 15 min. Checks `cancel` before each probe and never pollutes the cache if cancelled.
+fn cached_wg_mtu_stale(host: &str) -> Option<(u16, bool)> {
+    let key = host.trim().to_ascii_lowercase();
+    if key.is_empty() {
+        return None;
+    }
+    let guard = mtu_cache().lock().ok()?;
+    let entry = guard.get(&key)?;
+    let age = entry.probed_at.elapsed();
+    if age < MTU_CACHE_TTL {
+        Some((entry.mtu, false))
+    } else if age < MTU_STALE_TTL {
+        Some((entry.mtu, true))
+    } else {
+        None
+    }
+}
+
 pub fn discover_optimal_wg_mtu_cancellable(host: &str, cancel: Option<&AtomicBool>) -> u16 {
     let trimmed = host.trim();
     if trimmed.is_empty()
@@ -189,9 +207,16 @@ pub fn discover_optimal_wg_mtu_cancellable(host: &str, cancel: Option<&AtomicBoo
     if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
         return DEFAULT_WG_MTU;
     }
-    if let Some(cached) = cached_wg_mtu(trimmed) {
+    if let Some((cached, is_stale)) = cached_wg_mtu_stale(trimmed) {
+        if is_stale {
+            prewarm_wg_mtu_hosts(vec![trimmed.to_string()]);
+        }
         return cached;
     }
+    discover_optimal_wg_mtu_fresh(trimmed, cancel)
+}
+
+fn discover_optimal_wg_mtu_fresh(trimmed: &str, cancel: Option<&AtomicBool>) -> u16 {
     let Some(ip) = resolve_ipv4(trimmed) else {
         return DEFAULT_WG_MTU;
     };
@@ -224,6 +249,7 @@ pub fn discover_optimal_wg_mtu_cancellable(host: &str, cancel: Option<&AtomicBoo
     mtu
 }
 
+#[cfg(test)]
 pub fn discover_optimal_wg_mtu(host: &str) -> u16 {
     discover_optimal_wg_mtu_cancellable(host, None)
 }
@@ -263,7 +289,7 @@ pub fn prewarm_wg_mtu_hosts(hosts: Vec<String>) {
         for host in unique {
             handles.push(std::thread::spawn(move || {
                 win32::set_current_thread_below_normal();
-                let _ = discover_optimal_wg_mtu(&host);
+                let _ = discover_optimal_wg_mtu_fresh(&host, None);
             }));
         }
         for h in handles {

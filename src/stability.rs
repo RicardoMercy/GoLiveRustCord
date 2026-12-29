@@ -15,6 +15,7 @@ pub const WAITING_FOR_PEER_MAX_HOLD_SECS: u64 = 60;
 pub const STALL_FAILOVER_SECS: u64 = 12;
 pub const PLI_STORM_FAILOVER_SECS: u64 = 8;
 pub const POST_STREAM_STANDBY_DELAY_SECS: u64 = 15;
+pub const POST_CALL_SHUTDOWN_SECS: u64 = 15;
 pub const ISP_CUT_WINDOW_SECS: u64 = 60;
 pub const MAX_MIDLIVE_RECOVERIES: u32 = 2;
 pub const STANDBY_IDLE_DISMISS_SECS: u64 = 45;
@@ -53,6 +54,9 @@ pub struct StabilityInput<'a> {
     pub economy_mode: EconomyMode,
     pub active_mtu: u16,
     pub last_mtu_stepdown_at: Option<Instant>,
+    /// True when Discord voice UDP is excluded from the WireSock tunnel (`voz_direta`).
+    /// When true, direct-voice hiccups must never trigger VPN failover or kill an active Go Live.
+    pub voice_bypass_active: bool,
 }
 
 fn finalize_failover(reason: String, recent_count: usize) -> StabilityAction {
@@ -97,33 +101,38 @@ pub fn evaluate_tunnel_stability(input: &StabilityInput<'_>) -> StabilityAction 
         .count();
 
     // 1-3: Small-packet / transport failures — never caused by UDP MTU black-hole, so never step down MTU.
+    // Ignore voice-only failures when voice UDP is bypassed outside the tunnel (`voz_direta`).
     let transport_reason: Option<String> = if input.wiresock_handshake_failed {
         let detail = input
             .wiresock_error_detail
             .unwrap_or("timeout no handshake WireGuard");
         Some(format!("Falha no WireSock ({detail})"))
-    } else if let (Some(rtt), Some(at)) = (
-        input.telemetry.last_udp_ping_ms,
-        input.telemetry.last_udp_ping_at,
-    ) && rtt >= CRITICAL_PING_MS
-        && input.now.saturating_duration_since(at) < Duration::from_secs(20)
-    {
-        // Critical ping spike (>= 2000ms, e.g., the 5000ms Brazil disconnect bug)
-        Some(format!("Pico crítico de ping UDP ({rtt} ms)"))
-    } else if input.telemetry.voice_timed_out {
-        Some("Servidor de voz não respondeu (RTC travado)".into())
-    } else {
-        let disconnects_30s = input
-            .telemetry
-            .voice_disconnect_times
-            .iter()
-            .filter(|&&t| input.now.saturating_duration_since(t) < Duration::from_secs(30))
-            .count();
-        if disconnects_30s >= 2 {
-            Some(format!("Instabilidade na voz ({disconnects_30s} quedas em 30s)"))
+    } else if !input.voice_bypass_active {
+        if let (Some(rtt), Some(at)) = (
+            input.telemetry.last_udp_ping_ms,
+            input.telemetry.last_udp_ping_at,
+        ) && rtt >= CRITICAL_PING_MS
+            && input.now.saturating_duration_since(at) < Duration::from_secs(20)
+        {
+            // Critical ping spike (>= 2000ms, e.g., the 5000ms Brazil disconnect bug)
+            Some(format!("Pico crítico de ping UDP ({rtt} ms)"))
+        } else if input.telemetry.voice_timed_out {
+            Some("Servidor de voz não respondeu (RTC travado)".into())
         } else {
-            None
+            let disconnects_30s = input
+                .telemetry
+                .voice_disconnect_times
+                .iter()
+                .filter(|&&t| input.now.saturating_duration_since(t) < Duration::from_secs(30))
+                .count();
+            if disconnects_30s >= 2 {
+                Some(format!("Instabilidade na voz ({disconnects_30s} quedas em 30s)"))
+            } else {
+                None
+            }
         }
+    } else {
+        None
     };
     if let Some(reason) = transport_reason {
         return if input.auto_failover_enabled {
@@ -178,8 +187,9 @@ pub fn evaluate_tunnel_stability(input: &StabilityInput<'_>) -> StabilityAction 
         };
     }
 
-    // 5: Severe packet loss on voice while NOT about to release via Economy Mode
-    if input.auto_failover_enabled
+    // 5: Severe packet loss on voice while NOT about to release via Economy Mode and voice is inside tunnel
+    if !input.voice_bypass_active
+        && input.auto_failover_enabled
         && input.economy_mode == EconomyMode::Off
         && input
             .telemetry
@@ -212,6 +222,7 @@ pub fn evaluate_economy_release(
     fixed_timer_secs: u32,
     stream_seen_while_active: bool,
     idle_since_active: Option<Instant>,
+    keep_prearmed_in_call: bool,
     telemetry: &RustCordTelemetry,
 ) -> EconomyDecision {
     match mode {
@@ -246,6 +257,15 @@ pub fn evaluate_economy_release(
             }
         }
         EconomyMode::OnVideoFlow | EconomyMode::OnWatchConnected => {
+            // When voice UDP is bypassed outside the tunnel and Autopilot is ON,
+            // keep WireSock pre-armed during the whole voice call (0 ms stream start, direct low-ping voice).
+            if keep_prearmed_in_call && telemetry.voice_connected {
+                return EconomyDecision {
+                    release_reason: None,
+                    countdown_secs: None,
+                    hold_note: None,
+                };
+            }
             // Never release mid-stream (prevents Discord stream socket drops and PLI storms).
             if telemetry.watch_phase != WatchPhase::Idle {
                 let hold_note = if telemetry.is_broadcasting && telemetry.waiting_for_peer {
@@ -391,6 +411,7 @@ mod tests {
             economy_mode: EconomyMode::OnVideoFlow,
             active_mtu: crate::ping::SAFE_WG_MTU,
             last_mtu_stepdown_at: None,
+            voice_bypass_active: false,
         }
     }
 
@@ -466,7 +487,7 @@ mod tests {
         tel.watch_phase = WatchPhase::WaitingForPeer;
         tel.waiting_for_peer_since = Some(now - Duration::from_secs(12));
 
-        let d1 = evaluate_economy_release(now, 15, EconomyMode::OnVideoFlow, 5, 25, true, None, &tel);
+        let d1 = evaluate_economy_release(now, 15, EconomyMode::OnVideoFlow, 5, 25, true, None, false, &tel);
         assert!(d1.release_reason.is_none());
         assert!(d1.hold_note.is_some());
 
@@ -476,7 +497,7 @@ mod tests {
         tel.video_flowing_since = Some(now - Duration::from_secs(30));
         tel.last_fps = 60;
         tel.last_kbps = 4500;
-        let d2 = evaluate_economy_release(now, 45, EconomyMode::OnVideoFlow, 5, 25, true, None, &tel);
+        let d2 = evaluate_economy_release(now, 45, EconomyMode::OnVideoFlow, 5, 25, true, None, false, &tel);
         assert!(d2.release_reason.is_none());
         assert!(d2.countdown_secs.is_none());
 
@@ -491,6 +512,7 @@ mod tests {
             25,
             true,
             Some(now - Duration::from_secs(5)),
+            false,
             &tel,
         );
         assert!(d3.release_reason.is_none());
@@ -504,6 +526,7 @@ mod tests {
             25,
             true,
             Some(now - Duration::from_secs(POST_STREAM_STANDBY_DELAY_SECS)),
+            false,
             &tel,
         );
         assert!(d4.release_reason.is_some());
@@ -521,10 +544,84 @@ mod tests {
             25,
             false,
             Some(now - Duration::from_secs(120)),
+            false,
             &tel,
         );
         assert!(d.release_reason.is_none());
         assert!(d.countdown_secs.is_none());
+    }
+
+    #[test]
+    fn voice_bypass_ignores_direct_voice_hiccups_but_still_handles_wiresock_and_video() {
+        let now = Instant::now();
+        let mut tel = RustCordTelemetry::default();
+        tel.last_udp_ping_ms = Some(5000);
+        tel.last_udp_ping_at = Some(now);
+        tel.voice_timed_out = true;
+        tel.voice_disconnect_times.push_back(now - Duration::from_secs(2));
+        tel.voice_disconnect_times.push_back(now - Duration::from_secs(1));
+        tel.voice_health_at = Some(now);
+        tel.voice_packets_rx = 200;
+        tel.voice_loss_pct = 25;
+
+        let mut inp = base_input(now, &tel, &[]);
+        inp.voice_bypass_active = true;
+        inp.economy_mode = EconomyMode::Off;
+        assert_eq!(evaluate_tunnel_stability(&inp), StabilityAction::Healthy);
+
+        inp.wiresock_handshake_failed = true;
+        assert!(matches!(
+            evaluate_tunnel_stability(&inp),
+            StabilityAction::AutoFailover { .. }
+        ));
+
+        inp.wiresock_handshake_failed = false;
+        let _ = inp;
+        tel.watch_phase = WatchPhase::StuckZeroKbps;
+        tel.stuck_since = Some(now - Duration::from_secs(STALL_FAILOVER_SECS));
+        let mut inp_stall = base_input(now, &tel, &[]);
+        inp_stall.voice_bypass_active = true;
+        inp_stall.economy_mode = EconomyMode::Off;
+        assert!(matches!(
+            evaluate_tunnel_stability(&inp_stall),
+            StabilityAction::AutoFailover { .. }
+        ));
+    }
+
+    #[test]
+    fn economy_keeps_prearmed_tunnel_while_in_voice_call() {
+        let now = Instant::now();
+        let mut tel = RustCordTelemetry::default();
+        tel.voice_connected = true;
+        tel.watch_phase = WatchPhase::Idle;
+
+        let held = evaluate_economy_release(
+            now,
+            120,
+            EconomyMode::OnVideoFlow,
+            5,
+            25,
+            true,
+            Some(now - Duration::from_secs(60)),
+            true,
+            &tel,
+        );
+        assert!(held.release_reason.is_none());
+        assert!(held.countdown_secs.is_none());
+
+        tel.voice_connected = false;
+        let released = evaluate_economy_release(
+            now,
+            120,
+            EconomyMode::OnVideoFlow,
+            5,
+            25,
+            true,
+            Some(now - Duration::from_secs(POST_STREAM_STANDBY_DELAY_SECS)),
+            true,
+            &tel,
+        );
+        assert!(released.release_reason.is_some());
     }
 
     #[test]

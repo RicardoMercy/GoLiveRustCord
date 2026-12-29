@@ -2,6 +2,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeSet, HashMap};
 use std::net::{IpAddr, ToSocketAddrs};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -9,6 +10,8 @@ const PROTON_DEFAULT_IPV6_ADDR: &str = "2a07:b944::2:2/128";
 const DEFAULT_MTU: u16 = 1380;
 const DEFAULT_KEEPALIVE: u16 = 10;
 const DISCORD_DNS_CACHE_TTL: Duration = Duration::from_secs(10 * 60);
+const DISCORD_DNS_STALE_TTL: Duration = Duration::from_secs(6 * 60 * 60);
+static DNS_REFRESH_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ParsedEndpoint {
@@ -465,13 +468,40 @@ pub fn resolve_discord_disallowed_ips_detailed(
             failed_hosts: Vec::new(),
         };
     }
-    if let Ok(g) = discord_dns_cache().lock()
+    let stale_hit = if let Ok(g) = discord_dns_cache().lock()
         && let Some(hit) = g.get(&include_ipv6)
-        && hit.resolved_at.elapsed() < DISCORD_DNS_CACHE_TTL
     {
-        return hit.res.clone();
+        let age = hit.resolved_at.elapsed();
+        if age < DISCORD_DNS_CACHE_TTL {
+            return hit.res.clone();
+        }
+        if age < DISCORD_DNS_STALE_TTL {
+            Some(hit.res.clone())
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    if let Some(cached) = stale_hit {
+        if DNS_REFRESH_IN_FLIGHT
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            std::thread::spawn(move || {
+                crate::win32::set_current_thread_below_normal();
+                let _ = resolve_discord_dns_live(include_ipv6);
+                DNS_REFRESH_IN_FLIGHT.store(false, Ordering::Release);
+            });
+        }
+        return cached;
     }
 
+    resolve_discord_dns_live(include_ipv6)
+}
+
+fn resolve_discord_dns_live(include_ipv6: bool) -> DisallowedIpResolution {
     let mut cidrs = BTreeSet::new();
     for fallback in [
         "162.159.130.234/32",
@@ -486,6 +516,8 @@ pub fn resolve_discord_disallowed_ips_detailed(
     let hosts = [
         "gateway.discord.gg",
         "gateway-us-east1-b.discord.gg",
+        "gateway-us-east1-c.discord.gg",
+        "gateway-us-east1-d.discord.gg",
         "discord.com",
         "cdn.discordapp.com",
     ];

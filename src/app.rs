@@ -275,6 +275,7 @@ struct AppState {
     copy_clear_timer_active: bool,
     copy_clear_reset_pending: bool,
     copied_anim_start: Option<Instant>,
+    last_connect_click_at: Option<Instant>,
     #[cfg(windows)]
     render_cache: GdiRenderCache,
 }
@@ -329,6 +330,7 @@ impl AppState {
             copy_clear_timer_active: false,
             copy_clear_reset_pending: false,
             copied_anim_start: None,
+            last_connect_click_at: None,
             #[cfg(windows)]
             render_cache: GdiRenderCache::default(),
         }
@@ -624,7 +626,8 @@ impl AppState {
                     .as_ref()
                     .map(|s| s.settings.minimize_to_tray_on_close)
                     .unwrap_or(true);
-                if !min_to_tray {
+                if !min_to_tray && !self.shutting_down {
+                    self.shutting_down = true;
                     self.send(UiCommand::Shutdown);
                 }
                 return DeferredUiEffect::Destroy(self.hwnd);
@@ -670,12 +673,23 @@ impl AppState {
                 {
                     return DeferredUiEffect::None;
                 }
-                self.ripple_start = Some(Instant::now());
-                if self.orb_state() == OrbVisualState::Connecting {
+                let orb_state_now = self.orb_state();
+                if orb_state_now == OrbVisualState::Connecting {
+                    // Debounce accidental double-clicks on the Orb so they don't self-cancel immediately.
+                    if self
+                        .last_connect_click_at
+                        .is_some_and(|t| t.elapsed() < Duration::from_millis(350))
+                    {
+                        return DeferredUiEffect::None;
+                    }
+                    self.ripple_start = Some(Instant::now());
                     if let Some(ref mut sn) = self.snap {
                         sn.busy_message = Some("Cancelando…".into());
                     }
                     self.last_orb_state = OrbVisualState::Cancelling;
+                } else {
+                    self.last_connect_click_at = Some(Instant::now());
+                    self.ripple_start = Some(Instant::now());
                 }
                 self.send(UiCommand::ToggleTunnel);
             }
@@ -2277,7 +2291,7 @@ impl AppState {
             ("Trocar rota automaticamente se ping alto", cfg.auto_failover_on_instability, HitAction::ToggleAutoFailover),
             ("Manter túnel ligado após encerrar a live", cfg.economy_mode == EconomyMode::Off, HitAction::ToggleForceContinuous),
             ("Priorizar chave exclusiva no Automático", cfg.prefer_exclusive_route, HitAction::TogglePreferExclusive),
-            ("Ativar automaticamente ao abrir ou assistir live", cfg.auto_activate_on_block, HitAction::ToggleAutoBlock),
+            ("Ativar automaticamente ao entrar em chamada/live", cfg.auto_activate_on_block, HitAction::ToggleAutoBlock),
             ("Atalho global", cfg.hotkey_enabled, HitAction::ToggleHotkey),
             ("Fechar minimiza na bandeja", cfg.minimize_to_tray_on_close, HitAction::ToggleMinimizeToTray),
             ("Iniciar com o Windows", cfg.start_with_windows, HitAction::ToggleStartWithWindows),
@@ -4345,7 +4359,7 @@ unsafe extern "system" fn main_wnd_proc(
             APP_STATE.with(|slot| {
                 if let Some(ref mut state) = *slot.borrow_mut() {
                     let (upd_changed, need_restart) = state.updater.poll();
-                    if upd_changed && !state.updater.is_error && !state.updater.busy() {
+                    if upd_changed && !need_restart && !state.updater.is_error && !state.updater.busy() {
                         // Persist last_update_check_utc ONLY after a check actually succeeds!
                         let now_rfc = Utc::now().to_rfc3339();
                         state.mutate_settings(|c| c.last_update_check_utc = Some(now_rfc));

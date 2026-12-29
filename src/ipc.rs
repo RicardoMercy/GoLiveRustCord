@@ -478,15 +478,10 @@ impl IpcServer {
         on_shutdown: Arc<dyn Fn() + Send + Sync>,
         on_update_restart: Arc<dyn Fn() + Send + Sync>,
     ) -> Arc<dyn Fn(UiCommand) + Send + Sync> {
-        Arc::new(move |cmd: UiCommand| {
-            let is_shutdown = matches!(cmd, UiCommand::Shutdown);
-            let is_restart = matches!(cmd, UiCommand::UpdateRestart);
-            ctrl.send(cmd.into_controller_cmd());
-            if is_restart {
-                on_update_restart();
-            } else if is_shutdown {
-                on_shutdown();
-            }
+        Arc::new(move |cmd: UiCommand| match cmd {
+            UiCommand::UpdateRestart => on_update_restart(),
+            UiCommand::Shutdown => on_shutdown(),
+            other => ctrl.send(other.into_controller_cmd()),
         })
     }
 }

@@ -384,11 +384,18 @@ impl RustCordLogTailer {
                 self.telemetry.last_gateway_disconnect_reason = Some(reason.clone());
                 self.telemetry.last_event_summary = format!("Gateway fatal: {reason}");
             }
+            ParsedLogEvent::VoiceJoining => {
+                self.telemetry.voice_connected = false;
+                self.telemetry.voice_timed_out = false;
+                self.telemetry.last_event_summary = "Entrando na chamada de voz…".to_string();
+            }
             ParsedLogEvent::VoiceServer(server) => {
+                self.telemetry.voice_connected = false;
                 self.telemetry.voice_server = Some(server.clone());
                 self.telemetry.last_event_summary = format!("Servidor de voz: {server}");
             }
             ParsedLogEvent::VoiceConnecting(server) => {
+                self.telemetry.voice_connected = false;
                 self.telemetry.voice_server = Some(server.clone());
                 self.telemetry.last_event_summary = format!("Conectando voz em {server}…");
             }
@@ -721,6 +728,14 @@ impl RustCordLogTailer {
                 dropped,
                 keyframe_requests,
             } => {
+                let delta = match self.telemetry.prev_keyframe_requests {
+                    Some(prev) if *keyframe_requests >= prev => keyframe_requests - prev,
+                    Some(_) => *keyframe_requests,
+                    None => 0,
+                };
+                self.telemetry.prev_keyframe_requests = Some(*keyframe_requests);
+                self.telemetry.keyframe_request_delta = delta;
+
                 self.telemetry.last_codec = Some(codec.clone());
                 self.telemetry.last_resolution = Some(resolution.clone());
                 self.telemetry.last_fps = *fps;
@@ -729,7 +744,7 @@ impl RustCordLogTailer {
                 self.telemetry.last_dropped = *dropped;
                 self.telemetry.last_keyframe_requests = *keyframe_requests;
 
-                if *fps >= 5 && *kbps > 0 {
+                if *fps >= 1 && *kbps > 0 && resolution != "0x0" {
                     self.telemetry.watch_phase = WatchPhase::Flowing;
                     self.telemetry.stuck_since = None;
                     self.telemetry.video_stalled_at = None;
@@ -738,7 +753,10 @@ impl RustCordLogTailer {
                     }
                     self.telemetry.last_event_summary =
                         format!("Stream OK: {codec} {resolution} {fps}fps {kbps}kbps");
-                } else if *fps == 0 && *keyframe_requests >= 9 {
+                } else if *fps == 0
+                    && ((self.telemetry.peak_stream_kbps == 0 && *keyframe_requests >= 6)
+                        || delta >= 4)
+                {
                     self.telemetry.watch_phase = WatchPhase::StuckZeroKbps;
                     self.telemetry.video_flowing_since = None;
                     if self.telemetry.stuck_since.is_none() {
@@ -890,6 +908,7 @@ pub enum ParsedLogEvent {
     GatewayConnected,
     GatewayDisconnected { reason: String },
     GatewayFatal { reason: String },
+    VoiceJoining,
     VoiceServer(String),
     VoiceConnecting(String),
     VoiceConnected,
@@ -979,6 +998,9 @@ pub fn parse_rustcord_log_line(line: &str) -> Option<ParsedLogEvent> {
     if let Some(pos) = line.find("gateway: fatal: ") {
         let reason = line[pos + "gateway: fatal: ".len()..].trim().to_string();
         return Some(ParsedLogEvent::GatewayFatal { reason });
+    }
+    if line.contains("voice: joining channel") {
+        return Some(ParsedLogEvent::VoiceJoining);
     }
     if let Some(pos) = line.find("voice: voice server ") {
         let rest = &line[pos + "voice: voice server ".len()..];
@@ -1534,5 +1556,88 @@ mod tests {
         );
         assert_eq!(tailer.telemetry.watch_phase, WatchPhase::StuckZeroKbps);
         assert!(tailer.telemetry.video_stalled_at.is_some());
+    }
+
+    #[test]
+    fn voice_joining_and_server_clear_voice_connected() {
+        let mut tailer = RustCordLogTailer::new();
+        let now = Instant::now();
+        tailer.apply_event(&ParsedLogEvent::VoiceConnected, now);
+        assert!(tailer.telemetry.voice_connected);
+
+        let ev = parse_rustcord_log_line(
+            "[2001-01-02T12:00:00.000Z INFO  rustcord::voice_call] voice: joining channel 123456789012345678 (mute false deaf false)",
+        )
+        .unwrap();
+        assert_eq!(ev, ParsedLogEvent::VoiceJoining);
+        tailer.apply_event(&ev, now);
+        assert!(!tailer.telemetry.voice_connected);
+
+        tailer.apply_event(&ParsedLogEvent::VoiceConnected, now);
+        assert!(tailer.telemetry.voice_connected);
+        tailer.apply_event(&ParsedLogEvent::VoiceServer("c-test1-00000000".into()), now);
+        assert!(!tailer.telemetry.voice_connected);
+    }
+
+    #[test]
+    fn static_screen_low_fps_is_flowing_and_cumulative_kf_does_not_false_stall() {
+        let mut tailer = RustCordLogTailer::new();
+        let now = Instant::now();
+        tailer.apply_event(&ParsedLogEvent::WatchConnected(Some("5".into())), now);
+        tailer.apply_event(
+            &ParsedLogEvent::WatchStats {
+                codec: "H264".into(),
+                resolution: "1920x1080".into(),
+                fps: 4,
+                kbps: 198,
+                dropped: 0,
+                keyframe_requests: 1,
+            },
+            now,
+        );
+        assert_eq!(tailer.telemetry.watch_phase, WatchPhase::Flowing);
+
+        // Stream previously flowed well and accumulated kf=12 over 20 min.
+        tailer.apply_event(
+            &ParsedLogEvent::WatchStats {
+                codec: "H264".into(),
+                resolution: "1920x1080".into(),
+                fps: 30,
+                kbps: 3000,
+                dropped: 0,
+                keyframe_requests: 12,
+            },
+            now,
+        );
+        assert_eq!(tailer.telemetry.watch_phase, WatchPhase::Flowing);
+
+        // Static screen at 0fps with delta=0 (kf still 12) must NOT trigger StuckZeroKbps!
+        tailer.apply_event(
+            &ParsedLogEvent::WatchStats {
+                codec: "H264".into(),
+                resolution: "1920x1080".into(),
+                fps: 0,
+                kbps: 0,
+                dropped: 0,
+                keyframe_requests: 12,
+            },
+            now,
+        );
+        assert_eq!(tailer.telemetry.watch_phase, WatchPhase::Flowing);
+        assert!(tailer.telemetry.stuck_since.is_none());
+
+        // Active keyframe storm (12 -> 16, delta=4) at 0fps DOES trigger StuckZeroKbps.
+        tailer.apply_event(
+            &ParsedLogEvent::WatchStats {
+                codec: "H264".into(),
+                resolution: "1920x1080".into(),
+                fps: 0,
+                kbps: 0,
+                dropped: 0,
+                keyframe_requests: 16,
+            },
+            now,
+        );
+        assert_eq!(tailer.telemetry.watch_phase, WatchPhase::StuckZeroKbps);
     }
 }

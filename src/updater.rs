@@ -991,6 +991,7 @@ where
     Err("Download via WinHTTP disponível apenas no Windows.".into())
 }
 
+#[cfg(windows)]
 fn http_get_stream<F>(
     initial_url: &str,
     cancel: &AtomicBool,

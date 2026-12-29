@@ -1686,6 +1686,28 @@ mod imp {
         }
     }
 
+    pub fn allow_uipi_window_messages(hwnd: isize, msgs: &[u32]) {
+        const MSGFLT_ALLOW: u32 = 1;
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            fn ChangeWindowMessageFilterEx(
+                hwnd: windows_sys::Win32::Foundation::HWND,
+                message: u32,
+                action: u32,
+                p_change_filter_struct: *mut c_void,
+            ) -> i32;
+        }
+        if hwnd == 0 || msgs.is_empty() {
+            return;
+        }
+        let h = hwnd as windows_sys::Win32::Foundation::HWND;
+        for &msg in msgs {
+            unsafe {
+                let _ = ChangeWindowMessageFilterEx(h, msg, MSGFLT_ALLOW, null_mut());
+            }
+        }
+    }
+
 
 }
 
@@ -1826,27 +1848,7 @@ mod stub {
     pub fn stop_tunnel_service() -> bool {
         false
     }
-    pub fn best_interface_mtu_ipv4(ip: Ipv4Addr) -> Option<u32> {
-        use windows_sys::Win32::NetworkManagement::IpHelper::{
-            GetBestInterface, GetIfEntry2, MIB_IF_ROW2,
-        };
-        let dest = u32::from_ne_bytes(ip.octets());
-        let mut if_index: u32 = 0;
-        if unsafe { GetBestInterface(dest, &mut if_index) } != 0 || if_index == 0 {
-            return None;
-        }
-        let mut row: MIB_IF_ROW2 = unsafe { zeroed() };
-        row.InterfaceIndex = if_index;
-        if unsafe { GetIfEntry2(&mut row) } != 0 {
-            return None;
-        }
-        if row.Mtu >= 576 {
-            Some(row.Mtu)
-        } else {
-            None
-        }
-    }
-
+    pub fn allow_uipi_window_messages(_hwnd: isize, _msgs: &[u32]) {}
     pub fn clear_orphan_tunnel_routes() -> bool {
         false
     }
