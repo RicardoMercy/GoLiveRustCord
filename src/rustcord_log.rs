@@ -683,13 +683,14 @@ impl RustCordLogTailer {
                     if self.telemetry.video_flowing_since.is_none() {
                         self.telemetry.video_flowing_since = Some(now);
                     }
+                    let active_encoding = *fps >= 5;
                     let congestion_collapse =
-                        self.telemetry.peak_stream_kbps >= 1500 && *kbps <= 800 && delta >= 4;
-                    if delta >= 7 || congestion_collapse {
+                        active_encoding && self.telemetry.peak_stream_kbps >= 1500 && *kbps <= 800 && delta >= 4;
+                    if (delta >= 7 && *fps >= 2) || congestion_collapse {
                         self.telemetry.consecutive_pli_storm_ticks =
                             self.telemetry.consecutive_pli_storm_ticks.saturating_add(1);
                         self.telemetry.pli_storm_since.get_or_insert(now);
-                    } else if delta >= 4 {
+                    } else if delta >= 4 && active_encoding {
                         self.telemetry.consecutive_pli_storm_ticks =
                             self.telemetry.consecutive_pli_storm_ticks.saturating_add(1);
                         if self.telemetry.consecutive_pli_storm_ticks >= 2 {
@@ -711,7 +712,6 @@ impl RustCordLogTailer {
                     }
                 } else if *keyframe_requests >= 9 {
                     self.telemetry.watch_phase = WatchPhase::StuckZeroKbps;
-                    self.telemetry.video_flowing_since = None;
                     if self.telemetry.stuck_since.is_none() {
                         self.telemetry.stuck_since = Some(now);
                     }
@@ -736,6 +736,8 @@ impl RustCordLogTailer {
                 self.telemetry.prev_keyframe_requests = Some(*keyframe_requests);
                 self.telemetry.keyframe_request_delta = delta;
 
+                let prev_dropped = self.telemetry.last_dropped;
+                let new_drops = *dropped > prev_dropped;
                 self.telemetry.last_codec = Some(codec.clone());
                 self.telemetry.last_resolution = Some(resolution.clone());
                 self.telemetry.last_fps = *fps;
@@ -755,10 +757,9 @@ impl RustCordLogTailer {
                         format!("Stream OK: {codec} {resolution} {fps}fps {kbps}kbps");
                 } else if *fps == 0
                     && ((self.telemetry.peak_stream_kbps == 0 && *keyframe_requests >= 6)
-                        || delta >= 4)
+                        || (delta >= 4 && (new_drops || self.telemetry.video_stalled_at.is_some())))
                 {
                     self.telemetry.watch_phase = WatchPhase::StuckZeroKbps;
-                    self.telemetry.video_flowing_since = None;
                     if self.telemetry.stuck_since.is_none() {
                         self.telemetry.stuck_since = Some(now);
                     }
@@ -786,12 +787,14 @@ impl RustCordLogTailer {
                 }
             }
             ParsedLogEvent::GoLiveVideoStalled { detail } => {
-                if self.telemetry.video_stalled_at.is_none() {
-                    self.telemetry.video_stalled_at = Some(now);
-                }
                 self.telemetry.last_video_stall_detail = Some(detail.clone());
-                self.telemetry.last_event_summary =
-                    "Vídeo da Go Live travado (sem quadros nos últimos 10s)".to_string();
+                if !is_clean_network_video_stall(detail) {
+                    if self.telemetry.video_stalled_at.is_none() {
+                        self.telemetry.video_stalled_at = Some(now);
+                    }
+                    self.telemetry.last_event_summary =
+                        "Vídeo da Go Live travado (sem quadros nos últimos 10s)".to_string();
+                }
             }
             ParsedLogEvent::StreamEnded { stream_id, reason } => {
                 let matches_id = self
@@ -1211,6 +1214,26 @@ fn parse_stream_stats_fragment(stats: &str) -> Option<(String, String, u32, u32,
     Some((codec, resolution, fps, kbps, dropped, keyframe_requests))
 }
 
+/// Returns true when RustCord's `Go Live video stalled in the last 10 s` report proves
+/// the network delivered complete frames cleanly (0 rejected, >0 routed, 0 incomplete, >0 complete before DAVE),
+/// meaning it was a static screen / local DAVE hiccup rather than a VPN/MTU failure.
+pub fn is_clean_network_video_stall(detail: &str) -> bool {
+    let rejected = parse_leading_u32(detail);
+    let routed = detail
+        .find("packets, ")
+        .and_then(|p| parse_leading_u32(&detail[p + "packets, ".len()..]));
+    let incomplete = detail
+        .find("), ")
+        .and_then(|p| parse_leading_u32(&detail[p + "), ".len()..]));
+    let complete_before_dave = detail
+        .find("incomplete pictures, ")
+        .and_then(|p| parse_leading_u32(&detail[p + "incomplete pictures, ".len()..]));
+    rejected == Some(0)
+        && routed.is_some_and(|n| n > 0)
+        && incomplete == Some(0)
+        && complete_before_dave.is_some_and(|n| n > 0)
+}
+
 fn parse_leading_u32(s: &str) -> Option<u32> {
     let digits: String = s
         .trim_start()
@@ -1626,18 +1649,154 @@ mod tests {
         assert_eq!(tailer.telemetry.watch_phase, WatchPhase::Flowing);
         assert!(tailer.telemetry.stuck_since.is_none());
 
-        // Active keyframe storm (12 -> 16, delta=4) at 0fps DOES trigger StuckZeroKbps.
+        // Active keyframe storm (12 -> 16, delta=4) with new dropped frames at 0fps DOES trigger StuckZeroKbps.
         tailer.apply_event(
             &ParsedLogEvent::WatchStats {
                 codec: "H264".into(),
                 resolution: "1920x1080".into(),
                 fps: 0,
                 kbps: 0,
-                dropped: 0,
+                dropped: 5,
                 keyframe_requests: 16,
             },
             now,
         );
         assert_eq!(tailer.telemetry.watch_phase, WatchPhase::StuckZeroKbps);
+        assert!(tailer.telemetry.video_flowing_since.is_some());
+    }
+
+    #[test]
+    fn clean_network_video_stall_does_not_set_video_stalled_at() {
+        // Exact replay of message(6).txt lines 18:51:36 -> 18:51:56.
+        let mut tailer = RustCordLogTailer::new();
+        let now = Instant::now();
+        tailer.apply_event(&ParsedLogEvent::WatchConnected(Some("3".into())), now);
+        tailer.apply_event(
+            &ParsedLogEvent::WatchStats {
+                codec: "H264".into(),
+                resolution: "1920x1080".into(),
+                fps: 60,
+                kbps: 6780,
+                dropped: 291,
+                keyframe_requests: 60,
+            },
+            now,
+        );
+        tailer.apply_event(
+            &ParsedLogEvent::WatchStats {
+                codec: "H264".into(),
+                resolution: "1920x1080".into(),
+                fps: 1,
+                kbps: 387,
+                dropped: 291,
+                keyframe_requests: 75,
+            },
+            now,
+        );
+        let stall_detail = "0 rejected H264/RTX packets, 277 routed packets (0 unknown SSRC), 0 incomplete pictures, 28 complete before DAVE";
+        assert!(is_clean_network_video_stall(stall_detail));
+        tailer.apply_event(
+            &ParsedLogEvent::GoLiveVideoStalled {
+                detail: stall_detail.into(),
+            },
+            now,
+        );
+        assert!(tailer.telemetry.video_stalled_at.is_none());
+        tailer.apply_event(
+            &ParsedLogEvent::WatchStats {
+                codec: "H264".into(),
+                resolution: "1920x1080".into(),
+                fps: 1,
+                kbps: 0,
+                dropped: 291,
+                keyframe_requests: 80,
+            },
+            now,
+        );
+        tailer.apply_event(
+            &ParsedLogEvent::WatchStats {
+                codec: "H264".into(),
+                resolution: "1920x1080".into(),
+                fps: 0,
+                kbps: 0,
+                dropped: 291,
+                keyframe_requests: 87,
+            },
+            now,
+        );
+        assert!(tailer.telemetry.video_stalled_at.is_none());
+        assert_ne!(tailer.telemetry.watch_phase, WatchPhase::StuckZeroKbps);
+        assert!(tailer.telemetry.video_flowing_since.is_some());
+    }
+
+    #[test]
+    fn real_network_video_stall_sets_video_stalled_at() {
+        let mut tailer = RustCordLogTailer::new();
+        let now = Instant::now();
+        let blackhole = "0 rejected H264/RTX packets, 0 routed packets (0 unknown SSRC), 0 incomplete pictures, 0 complete before DAVE";
+        assert!(!is_clean_network_video_stall(blackhole));
+        tailer.apply_event(
+            &ParsedLogEvent::GoLiveVideoStalled {
+                detail: blackhole.into(),
+            },
+            now,
+        );
+        assert!(tailer.telemetry.video_stalled_at.is_some());
+
+        let mut tailer2 = RustCordLogTailer::new();
+        let lossy = "12 rejected H264/RTX packets, 5 routed packets (0 unknown SSRC), 3 incomplete pictures, 0 complete before DAVE";
+        assert!(!is_clean_network_video_stall(lossy));
+        tailer2.apply_event(
+            &ParsedLogEvent::GoLiveVideoStalled {
+                detail: lossy.into(),
+            },
+            now,
+        );
+        assert!(tailer2.telemetry.video_stalled_at.is_some());
+    }
+
+    #[test]
+    fn static_broadcaster_screen_does_not_false_trigger_pli_storm() {
+        let mut tailer = RustCordLogTailer::new();
+        let now = Instant::now();
+        tailer.apply_event(&ParsedLogEvent::GoLiveLive(Some("2".into())), now);
+        tailer.apply_event(
+            &ParsedLogEvent::GoLiveStats {
+                codec: "H264".into(),
+                resolution: "1920x1080".into(),
+                fps: 40,
+                kbps: 2304,
+                dropped: 4303,
+                keyframe_requests: 113,
+                waiting_for_peer: false,
+            },
+            now,
+        );
+        tailer.apply_event(
+            &ParsedLogEvent::GoLiveStats {
+                codec: "H264".into(),
+                resolution: "1920x1080".into(),
+                fps: 1,
+                kbps: 77,
+                dropped: 4303,
+                keyframe_requests: 119,
+                waiting_for_peer: false,
+            },
+            now,
+        );
+        assert!(tailer.telemetry.pli_storm_since.is_none());
+        tailer.apply_event(
+            &ParsedLogEvent::GoLiveStats {
+                codec: "H264".into(),
+                resolution: "1920x1080".into(),
+                fps: 0,
+                kbps: 60,
+                dropped: 4303,
+                keyframe_requests: 124,
+                waiting_for_peer: false,
+            },
+            now,
+        );
+        assert!(tailer.telemetry.pli_storm_since.is_none());
     }
 }

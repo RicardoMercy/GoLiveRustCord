@@ -169,11 +169,9 @@ pub fn evaluate_tunnel_stability(input: &StabilityInput<'_>) -> StabilityAction 
         None
     };
     if let Some(reason) = stall_reason {
-        let already_flowed_well = input.telemetry.peak_stream_kbps >= 1500
-            && input
-                .telemetry
-                .video_flowing_since
-                .is_some_and(|t| input.now.saturating_duration_since(t) >= Duration::from_secs(30));
+        // Once a stream has already pushed >= 1500 kbps of video frames on this route/MTU,
+        // MTU 1380 is proven working on this path — never downgrade MTU mid-stream.
+        let already_flowed_well = input.telemetry.peak_stream_kbps >= 1500;
         if input.active_mtu > crate::ping::SAFE_WG_MTU && !already_flowed_well {
             return StabilityAction::StepDownMtu {
                 next_mtu: crate::ping::SAFE_WG_MTU,
@@ -722,6 +720,19 @@ mod tests {
         inp.active_mtu = 1380;
         assert!(matches!(
             evaluate_tunnel_stability(&inp),
+            StabilityAction::AutoFailover { .. }
+        ));
+
+        // Even if video_flowing_since is None (cleared or freshly reset), peak_stream_kbps >= 1500
+        // proves the current MTU works and must skip StepDownMtu.
+        tel.video_flowing_since = None;
+        let inp_no_since = base_input(now, &tel, &[]);
+        let inp_no_since = StabilityInput {
+            active_mtu: 1380,
+            ..inp_no_since
+        };
+        assert!(matches!(
+            evaluate_tunnel_stability(&inp_no_since),
             StabilityAction::AutoFailover { .. }
         ));
     }

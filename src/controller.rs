@@ -602,6 +602,8 @@ fn worker_loop(
     let mut last_voice_ip_probe: Option<Instant> = None;
     let mut voice_bypass_active_on_tunnel = false;
     let mut voice_bypass_disabled_for_call = false;
+    let mut reload_voice_bypass_attempted = false;
+    let mut last_flow_log_at: Option<Instant> = None;
     let mut dismissed_alert: Option<String> = None;
     let mut last_log_revision: u64 = u64::MAX;
     let mut last_tray_sig: Option<(IconTone, &'static str, bool)> = None;
@@ -704,6 +706,8 @@ fn worker_loop(
                     last_voice_ip_probe = None;
                     voice_bypass_active_on_tunnel = false;
                     voice_bypass_disabled_for_call = false;
+                    reload_voice_bypass_attempted = false;
+                    last_flow_log_at = None;
                     auto_triggered_for_call = false;
                     tunnel_auto_armed_for_call = false;
                     needs_voice_resync = false;
@@ -989,6 +993,7 @@ fn worker_loop(
                                         }
                                     } else if reload_ok {
                                         tailer.reset_stream_timers();
+                                        last_flow_log_at = None;
                                         active_route_id = Some(next_route.id.clone());
                                         active_route_key_hash = Some(next_route.key_hash.clone());
                                         active_route_key_label =
@@ -1041,6 +1046,7 @@ fn worker_loop(
                                         ) {
                                             Ok(act) => {
                                                 tailer.reset_stream_timers();
+                                                last_flow_log_at = None;
                                                 voice_bypass_active_on_tunnel =
                                                     act.voice_bypass_active;
                                                 active_route_id = Some(act.route_id);
@@ -1487,6 +1493,8 @@ fn worker_loop(
                     match result {
                         Ok(act) => {
                             tailer.reset_stream_timers();
+                            last_flow_log_at = None;
+                            reload_voice_bypass_attempted = false;
                             auto_triggered_for_stream = None;
                             tunnel_auto_armed_for_call = auto_armed;
                             needs_voice_resync = false;
@@ -1762,6 +1770,7 @@ fn worker_loop(
                         }
                     } else if reload_ok {
                         tailer.reset_stream_timers();
+                        last_flow_log_at = None;
                         active_route_id = Some(next_route.id.clone());
                         active_route_key_hash = Some(next_route.key_hash.clone());
                         active_route_key_label = Some(next_route.key_badge().to_string());
@@ -1816,6 +1825,7 @@ fn worker_loop(
                         ) {
                             Ok(act) => {
                                 tailer.reset_stream_timers();
+                                last_flow_log_at = None;
                                 voice_bypass_active_on_tunnel = act.voice_bypass_active;
                                 active_route_id = Some(act.route_id);
                                 active_route_key_hash = Some(act.key_hash.clone());
@@ -1985,6 +1995,7 @@ fn worker_loop(
                         }
                     } else if reload_ok {
                         tailer.reset_stream_timers();
+                        last_flow_log_at = None;
                         logger.info(
                             "config",
                             format!(
@@ -2038,6 +2049,7 @@ fn worker_loop(
                         ) {
                             Ok(act) => {
                                 tailer.reset_stream_timers();
+                                last_flow_log_at = None;
                                 voice_bypass_active_on_tunnel = act.voice_bypass_active;
                                 active_route_id = Some(act.route_id);
                                 active_route_key_hash = Some(act.key_hash.clone());
@@ -2097,13 +2109,24 @@ fn worker_loop(
                     notify(&state, &mut last_tray_sig);
                 }
                 ControllerCmd::ReloadVoiceBypass => {
+                    let drop_recent = tailer
+                        .telemetry
+                        .last_stream_drop_at
+                        .is_some_and(|t| t.elapsed() < Duration::from_secs(8));
+                    let handle_fresh = active_handle
+                        .as_ref()
+                        .is_some_and(|h| h.started_at.elapsed() < Duration::from_secs(5));
                     if !active_handle.as_ref().is_some_and(|h| !h.paused)
                         || voice_bypass_disabled_for_call
+                        || voice_bypass_active_on_tunnel
                         || voice_udp_ips.is_empty()
                         || tailer.telemetry.watch_phase != WatchPhase::Idle
+                        || drop_recent
+                        || handle_fresh
                     {
                         continue;
                     }
+                    reload_voice_bypass_attempted = true;
                     let (settings_now, routes_now, cooldowns_now, rc_opt) = {
                         let s = state.lock().unwrap();
                         (
@@ -2290,6 +2313,7 @@ fn worker_loop(
                         }
                     } else if reload_ok {
                         tailer.reset_stream_timers();
+                        last_flow_log_at = None;
                         if let Ok(mut s) = state.lock() {
                             s.busy = false;
                             s.busy_message = None;
@@ -2330,6 +2354,7 @@ fn worker_loop(
                         ) {
                             Ok(act) => {
                                 tailer.reset_stream_timers();
+                                last_flow_log_at = None;
                                 voice_bypass_active_on_tunnel = act.voice_bypass_active;
                                 active_route_id = Some(act.route_id);
                                 active_route_key_hash = Some(act.key_hash.clone());
@@ -2638,6 +2663,7 @@ fn worker_loop(
                         notify(&state, &mut last_tray_sig);
                     } else if let (true, Some(route)) = (resume_err.is_none(), route_opt) {
                         tailer.reset_stream_timers();
+                        last_flow_log_at = None;
                         standby_idle_since = None;
                         stream_seen_while_active = !matches!(tailer.telemetry.watch_phase, WatchPhase::Idle);
                         active_idle_since = None;
@@ -2714,6 +2740,7 @@ fn worker_loop(
                     }
                     if let Some(handle) = active_handle.take() {
                         voice_bypass_active_on_tunnel = false;
+                        reload_voice_bypass_attempted = false;
                         tunnel_auto_armed_for_call = false;
                         needs_voice_resync = false;
                         voice_left_at = None;
@@ -3029,6 +3056,7 @@ fn worker_loop(
                         voice_ip_probe_attempts = 0;
                         last_voice_ip_probe = None;
                         voice_bypass_disabled_for_call = false;
+                        reload_voice_bypass_attempted = false;
                         auto_triggered_for_call = false;
                         voice_left_at = None;
                         if let Ok(mut s) = state.lock() {
@@ -3045,6 +3073,7 @@ fn worker_loop(
                         voice_ip_probe_attempts = 0;
                         last_voice_ip_probe = None;
                         voice_bypass_disabled_for_call = false;
+                        reload_voice_bypass_attempted = false;
                         auto_triggered_for_call = false;
                         needs_voice_resync = false;
                         voice_left_at = Some(now);
@@ -3068,12 +3097,23 @@ fn worker_loop(
                         logger.info("rustcord-log", "Sua Go Live está pronta — aguardando 1º espectador.");
                     }
                     ParsedLogEvent::GoLiveLive(_) => {
+                        last_flow_log_at = None;
                         logger.info("rustcord-log", "Sua Go Live entrou no ar no RustCord.");
                     }
                     ParsedLogEvent::GoLiveVideoStalled { detail } => {
-                        logger.warn("rustcord-log", format!("Vídeo Go Live travado (10s): {detail}"));
+                        if crate::rustcord_log::is_clean_network_video_stall(detail) {
+                            logger.info(
+                                "rustcord-log",
+                                format!(
+                                    "Aviso de quadro parado com rede limpa (tela estática/DAVE, ignorado pelo watchdog): {detail}"
+                                ),
+                            );
+                        } else {
+                            logger.warn("rustcord-log", format!("Vídeo Go Live travado (10s): {detail}"));
+                        }
                     }
                     ParsedLogEvent::WatchConnected(_) => {
+                        last_flow_log_at = None;
                         logger.info("rustcord-log", "Stream conectada no RustCord.");
                     }
                     ParsedLogEvent::GoLiveStats {
@@ -3083,7 +3123,7 @@ fn worker_loop(
                         waiting_for_peer: false,
                         ..
                     } if *kbps > 0 || *fps > 0 => {
-                        if let Some(_) = tailer.telemetry.pli_storm_since {
+                        if tailer.telemetry.pli_storm_since.is_some() {
                             logger.warn(
                                 "rustcord-log",
                                 format!(
@@ -3091,7 +3131,10 @@ fn worker_loop(
                                     tailer.telemetry.keyframe_request_delta
                                 ),
                             );
-                        } else {
+                        } else if last_flow_log_at
+                            .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(300))
+                        {
+                            last_flow_log_at = Some(now);
                             logger.info("rustcord-log", format!("Go Live fluindo: {resolution} {fps}fps {kbps}kbps."));
                         }
                     }
@@ -3101,18 +3144,25 @@ fn worker_loop(
                         kbps,
                         ..
                     } if *kbps > 0 || *fps > 0 => {
-                        logger.info("rustcord-log", format!("Vídeo fluindo: {resolution} {fps}fps {kbps}kbps."));
+                        if last_flow_log_at
+                            .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(300))
+                        {
+                            last_flow_log_at = Some(now);
+                            logger.info("rustcord-log", format!("Vídeo fluindo: {resolution} {fps}fps {kbps}kbps."));
+                        }
                     }
                     ParsedLogEvent::StreamEnded {
                         stream_id,
                         reason: Some(reason),
                     } => {
+                        last_flow_log_at = None;
                         logger.warn(
                             "rustcord-log",
                             format!("Transmissão {stream_id} caiu involuntariamente: {reason}"),
                         );
                     }
                     ParsedLogEvent::StreamEnded { reason: None, .. } | ParsedLogEvent::WatchStopped => {
+                        last_flow_log_at = None;
                         adaptive_locked_continuous = false;
                         standby_recovery_count = 0;
                         standby_idle_since = None;
@@ -3211,18 +3261,29 @@ fn worker_loop(
                         s.voice_direct_ips = list;
                     }
                     voice_udp_ips = captured;
-                    // Fix #2: if tunnel was started manually before joining voice, hot-reload to exclude it.
-                    if active_handle.as_ref().is_some_and(|h| !h.paused)
-                        && !voice_bypass_active_on_tunnel
-                        && !voice_bypass_disabled_for_call
-                        && !needs_voice_resync
-                        && tailer.telemetry.watch_phase == WatchPhase::Idle
-                    {
-                        let _ = self_tx.send(ControllerCmd::ReloadVoiceBypass);
-                    }
                     need_notify = true;
                 }
             }
+        }
+
+        // Fix #2 (guarded in v0.6.1): if tunnel was started manually before joining voice,
+        // apply direct-voice bypass once, strictly outside recent drops or freshly reloaded tunnels.
+        if active_handle
+            .as_ref()
+            .is_some_and(|h| !h.paused && h.started_at.elapsed() >= Duration::from_secs(5))
+            && !voice_udp_ips.is_empty()
+            && !voice_bypass_active_on_tunnel
+            && !voice_bypass_disabled_for_call
+            && !reload_voice_bypass_attempted
+            && !needs_voice_resync
+            && tailer.telemetry.watch_phase == WatchPhase::Idle
+            && tailer
+                .telemetry
+                .last_stream_drop_at
+                .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(8))
+        {
+            reload_voice_bypass_attempted = true;
+            let _ = self_tx.send(ControllerCmd::ReloadVoiceBypass);
         }
 
         let (economy_mode_now, fixed_timer_secs_now, auto_failover_now, auto_activate_now, hk_enabled_now, hk_shortcut_now, rustcord_alive, wiresock_installed, active_mtu_now) = {
