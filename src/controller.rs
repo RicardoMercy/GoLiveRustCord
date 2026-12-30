@@ -3063,6 +3063,7 @@ fn worker_loop(
                             s.voice_direct_ips.clear();
                         }
                         if active_handle.as_ref().is_some_and(|h| !h.paused)
+                            && voice_bypass_active_on_tunnel
                             && tailer.telemetry.watch_phase == WatchPhase::Idle
                         {
                             needs_voice_resync = true;
@@ -3502,12 +3503,20 @@ fn worker_loop(
                 // Standby mode: WireSock stopped (low BR ping!), supervisor waiting silently for mid-live freeze
                 // or newly captured voice channel IP after a channel switch.
                 if needs_voice_resync {
-                    if tailer.telemetry.voice_connected && !voice_udp_ips.is_empty() {
+                    if tailer.telemetry.watch_phase != WatchPhase::Idle {
+                        needs_voice_resync = false;
+                    } else if tailer.telemetry.voice_connected && !voice_udp_ips.is_empty() {
                         needs_voice_resync = false;
                         standby_trigger = Some(ControllerCmd::ResumeFromStandby {
                             reason: "Nova sala de voz detectada — religando túnel com voz direta!".into(),
                             lock_continuous: false,
                         });
+                    } else if (tailer.telemetry.voice_connected && voice_ip_probe_attempts >= 3)
+                        || handle.standby_since.is_some_and(|t| {
+                            now.saturating_duration_since(t) >= Duration::from_secs(10)
+                        })
+                    {
+                        needs_voice_resync = false;
                     } else if !tailer.telemetry.voice_connected
                         && voice_left_at.is_some_and(|t| {
                             now.saturating_duration_since(t) >= Duration::from_secs(POST_CALL_SHUTDOWN_SECS)
@@ -3518,7 +3527,11 @@ fn worker_loop(
                             "Chamada de voz encerrada — túnel desligado automaticamente.".into(),
                         );
                     }
-                } else {
+                }
+                if !needs_voice_resync
+                    && standby_trigger.is_none()
+                    && post_call_shutdown_trigger.is_none()
+                {
                     if tailer.telemetry.watch_phase == WatchPhase::Idle {
                         standby_idle_since.get_or_insert(now);
                     } else {

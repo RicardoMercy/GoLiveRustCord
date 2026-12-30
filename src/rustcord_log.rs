@@ -6,7 +6,7 @@ use std::collections::VecDeque;
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::PathBuf;
-use std::time::{Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 #[cfg(windows)]
 use std::os::windows::fs::OpenOptionsExt;
@@ -347,6 +347,14 @@ impl RustCordLogTailer {
     }
 
     fn record_voice_instability(&mut self, reason: String, now: Instant) {
+        if self
+            .telemetry
+            .last_voice_disconnect_at
+            .is_some_and(|prev| now.saturating_duration_since(prev) < Duration::from_millis(500))
+        {
+            self.telemetry.last_voice_disconnect_reason = Some(reason);
+            return;
+        }
         self.telemetry.voice_disconnect_count =
             self.telemetry.voice_disconnect_count.saturating_add(1);
         self.telemetry.last_voice_disconnect_reason = Some(reason);
@@ -449,7 +457,7 @@ impl RustCordLogTailer {
                 }
                 self.telemetry.last_event_summary = format!("Voz desconectou: {reason}");
             }
-            ParsedLogEvent::VoiceRejoin { reason, .. } => {
+            ParsedLogEvent::VoiceRejoin { attempt, reason } => {
                 self.telemetry.voice_connected = false;
                 let lower = reason.to_ascii_lowercase();
                 if lower.contains("não respondeu")
@@ -457,7 +465,7 @@ impl RustCordLogTailer {
                     || lower.contains("did not respond")
                     || lower.contains("timed out")
                     || lower.contains("heartbeat")
-                    || lower.contains("path lost")
+                    || (*attempt >= 2 && lower.contains("path lost"))
                 {
                     self.telemetry.voice_timed_out = true;
                 }
@@ -1798,5 +1806,35 @@ mod tests {
             now,
         );
         assert!(tailer.telemetry.pli_storm_since.is_none());
+    }
+
+    #[test]
+    fn paired_voice_disconnect_and_path_lost_rejoin_1_do_not_false_timeout_or_double_count() {
+        let mut tailer = RustCordLogTailer::new();
+        let now = Instant::now();
+        let disc = parse_rustcord_log_line(
+            "[2001-01-03T12:00:00.871Z INFO  rustcord::voice_call] voice: disconnected (Some(\"Voice audio path lost after a network change\"), call 2)",
+        )
+        .expect("should parse disconnect");
+        let rejoin1 = parse_rustcord_log_line(
+            "[2001-01-03T12:00:00.871Z INFO  rustcord::voice_call] voice: rejoin 1 in 1s: Voice audio path lost after a network change",
+        )
+        .expect("should parse rejoin 1");
+        let rejoin2 = parse_rustcord_log_line(
+            "[2001-01-03T12:00:03.000Z INFO  rustcord::voice_call] voice: rejoin 2 in 2s: Voice audio path lost after a network change",
+        )
+        .expect("should parse rejoin 2");
+
+        tailer.apply_event(&disc, now);
+        tailer.apply_event(&rejoin1, now + Duration::from_millis(50));
+
+        assert_eq!(tailer.telemetry.voice_disconnect_count, 1);
+        assert_eq!(tailer.telemetry.voice_disconnect_times.len(), 1);
+        assert!(!tailer.telemetry.voice_timed_out);
+
+        tailer.apply_event(&rejoin2, now + Duration::from_secs(2));
+        assert_eq!(tailer.telemetry.voice_disconnect_count, 2);
+        assert_eq!(tailer.telemetry.voice_disconnect_times.len(), 2);
+        assert!(tailer.telemetry.voice_timed_out);
     }
 }
