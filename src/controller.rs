@@ -115,7 +115,11 @@ pub enum ControllerCmd {
     ActivateTunnel { auto_armed: bool },
     DeactivateTunnel { economy_reason: Option<String> },
     PauseToStandby { reason: String },
-    ResumeFromStandby { reason: String, lock_continuous: bool },
+    ResumeFromStandby {
+        reason: String,
+        lock_continuous: bool,
+        is_freeze_recovery: bool,
+    },
     SwitchToNextRoute { avoid_current: bool, auto_reason: Option<String> },
     StepDownMtu { next_mtu: u16, reason: String },
     ReloadVoiceBypass,
@@ -1450,6 +1454,7 @@ fn worker_loop(
                             let _ = self_tx.send(ControllerCmd::ResumeFromStandby {
                                 reason: "Religando túnel…".into(),
                                 lock_continuous: lock_cont,
+                                is_freeze_recovery: false,
                             });
                         } else {
                             let _ = self_tx.send(ControllerCmd::DeactivateTunnel {
@@ -1467,6 +1472,7 @@ fn worker_loop(
                             let _ = self_tx.send(ControllerCmd::ResumeFromStandby {
                                 reason: "Religando túnel…".into(),
                                 lock_continuous: lock_cont,
+                                is_freeze_recovery: false,
                             });
                         }
                         continue;
@@ -2570,6 +2576,9 @@ fn worker_loop(
                     match paused_res {
                         Some(Ok(())) => {
                             standby_idle_since = None;
+                            if tailer.telemetry.watch_phase == WatchPhase::Idle {
+                                standby_recovery_count = 0;
+                            }
                             stream_seen_while_active = false;
                             active_idle_since = None;
                             voice_bypass_active_on_tunnel = false;
@@ -2603,6 +2612,7 @@ fn worker_loop(
                 ControllerCmd::ResumeFromStandby {
                     reason,
                     lock_continuous,
+                    is_freeze_recovery,
                 } => {
                     let is_paused = active_handle.as_ref().is_some_and(|h| h.paused);
                     if !is_paused {
@@ -2743,7 +2753,7 @@ fn worker_loop(
                         active_idle_since = None;
                         if lock_continuous {
                             adaptive_locked_continuous = true;
-                        } else {
+                        } else if is_freeze_recovery {
                             standby_recovery_count = standby_recovery_count.saturating_add(1);
                         }
                         active_route_id = Some(route.id.clone());
@@ -3231,6 +3241,7 @@ fn worker_loop(
                         reason: Some(reason),
                     } => {
                         last_flow_log_at = None;
+                        auto_triggered_for_stream = None;
                         logger.warn(
                             "rustcord-log",
                             format!("Transmissão {stream_id} caiu involuntariamente: {reason}"),
@@ -3238,6 +3249,7 @@ fn worker_loop(
                     }
                     ParsedLogEvent::StreamEnded { reason: None, .. } | ParsedLogEvent::WatchStopped => {
                         last_flow_log_at = None;
+                        auto_triggered_for_stream = None;
                         adaptive_locked_continuous = false;
                         standby_recovery_count = 0;
                         standby_idle_since = None;
@@ -3586,6 +3598,7 @@ fn worker_loop(
                         standby_trigger = Some(ControllerCmd::ResumeFromStandby {
                             reason: "Nova sala de voz detectada — religando túnel com voz direta!".into(),
                             lock_continuous: false,
+                            is_freeze_recovery: false,
                         });
                     } else if (tailer.telemetry.voice_connected && voice_ip_probe_attempts >= 3)
                         || handle.standby_since.is_some_and(|t| {
@@ -3623,16 +3636,21 @@ fn worker_loop(
                         &tailer.telemetry,
                     ) {
                         StandbyAction::HoldStandby => {}
-                        StandbyAction::ResumeTemporary { reason } => {
+                        StandbyAction::ResumeTemporary {
+                            reason,
+                            is_freeze_recovery,
+                        } => {
                             standby_trigger = Some(ControllerCmd::ResumeFromStandby {
                                 reason,
                                 lock_continuous: false,
+                                is_freeze_recovery,
                             });
                         }
                         StandbyAction::ResumeAndLock { reason } => {
                             standby_trigger = Some(ControllerCmd::ResumeFromStandby {
                                 reason,
                                 lock_continuous: true,
+                                is_freeze_recovery: false,
                             });
                         }
                         StandbyAction::DismissStandby { reason } => {

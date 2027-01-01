@@ -290,7 +290,11 @@ impl RustCordLogTailer {
     }
 
     pub fn reset_stream_timers(&mut self) {
-        self.telemetry.watch_connected_at = None;
+        self.telemetry.watch_connected_at = if matches!(self.telemetry.watch_phase, WatchPhase::Connected) {
+            Some(Instant::now())
+        } else {
+            None
+        };
         self.telemetry.waiting_for_peer_since = None;
         self.telemetry.video_flowing_since = None;
         self.telemetry.stuck_since = None;
@@ -755,11 +759,17 @@ impl RustCordLogTailer {
                             format!("Sua Go Live fluindo: {codec} {resolution} {fps}fps {kbps}kbps");
                     }
                 } else if *keyframe_requests >= 9
-                    || (self.telemetry.peak_stream_kbps == 0
-                        && *keyframe_requests >= 3
-                        && self.telemetry.watch_connected_at.is_some_and(|c| {
-                            now.saturating_duration_since(c) >= Duration::from_secs(15)
-                        }))
+                    || (self.telemetry.peak_stream_kbps == 0 && {
+                        if self.telemetry.watch_phase == WatchPhase::Connected
+                            && self.telemetry.watch_connected_at.is_none()
+                        {
+                            self.telemetry.watch_connected_at = Some(now);
+                        }
+                        *keyframe_requests >= 3
+                            && self.telemetry.watch_connected_at.is_some_and(|c| {
+                                now.saturating_duration_since(c) >= Duration::from_secs(15)
+                            })
+                    })
                 {
                     self.telemetry.watch_phase = WatchPhase::StuckZeroKbps;
                     if self.telemetry.stuck_since.is_none() {
@@ -810,11 +820,17 @@ impl RustCordLogTailer {
                 } else if *fps == 0
                     && ((self.telemetry.peak_stream_kbps == 0
                         && *kbps == 0
-                        && (*keyframe_requests >= 6
-                            || (*keyframe_requests >= 3
+                        && (*keyframe_requests >= 6 || {
+                            if self.telemetry.watch_phase == WatchPhase::Connected
+                                && self.telemetry.watch_connected_at.is_none()
+                            {
+                                self.telemetry.watch_connected_at = Some(now);
+                            }
+                            *keyframe_requests >= 3
                                 && self.telemetry.watch_connected_at.is_some_and(|c| {
                                     now.saturating_duration_since(c) >= Duration::from_secs(15)
-                                }))))
+                                })
+                        }))
                         || (delta >= 4 && (new_drops || self.telemetry.video_stalled_at.is_some())))
                 {
                     self.telemetry.watch_phase = WatchPhase::StuckZeroKbps;
@@ -1997,5 +2013,20 @@ mod tests {
         );
         assert_eq!(tailer.telemetry.consecutive_zero_flow_stalls, 0);
         assert!(tailer.telemetry.last_zero_flow_stall_at.is_none());
+    }
+
+    #[test]
+    fn reset_stream_timers_preserves_connected_baseline_for_stuck_detection() {
+        let mut tailer = RustCordLogTailer::new();
+        let t0 = Instant::now();
+        tailer.apply_event(&ParsedLogEvent::WatchConnected(Some("4".into())), t0);
+        tailer.reset_stream_timers();
+        assert_eq!(tailer.telemetry.watch_phase, WatchPhase::Connected);
+        assert!(tailer.telemetry.watch_connected_at.is_some());
+
+        tailer.apply_event(&ParsedLogEvent::WatchStopped, t0 + Duration::from_secs(2));
+        tailer.reset_stream_timers();
+        assert_eq!(tailer.telemetry.watch_phase, WatchPhase::Idle);
+        assert!(tailer.telemetry.watch_connected_at.is_none());
     }
 }

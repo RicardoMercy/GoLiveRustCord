@@ -23,7 +23,7 @@ pub const STANDBY_IDLE_DISMISS_SECS: u64 = 45;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StandbyAction {
     HoldStandby,
-    ResumeTemporary { reason: String },
+    ResumeTemporary { reason: String, is_freeze_recovery: bool },
     ResumeAndLock { reason: String },
     DismissStandby { reason: String },
 }
@@ -101,22 +101,32 @@ pub fn evaluate_tunnel_stability(input: &StabilityInput<'_>) -> StabilityAction 
         .count();
 
     // 1-3: Small-packet / transport failures — never caused by UDP MTU black-hole, so never step down MTU.
-    // Ignore voice-only failures when voice UDP is bypassed outside the tunnel (`voz_direta`).
+    // Ignore voice-only failures when voice UDP is bypassed outside the tunnel (`voz_direta`),
+    // EXCEPT critical UDP ping spikes while a Go Live stream is connecting/stuck (stream shares this telemetry).
+    let stream_connecting_or_stuck = matches!(
+        input.telemetry.watch_phase,
+        WatchPhase::Requesting
+            | WatchPhase::Connecting
+            | WatchPhase::Connected
+            | WatchPhase::StuckZeroKbps
+    );
     let transport_reason: Option<String> = if input.wiresock_handshake_failed {
         let detail = input
             .wiresock_error_detail
             .unwrap_or("timeout no handshake WireGuard");
         Some(format!("Falha no WireSock ({detail})"))
-    } else if !input.voice_bypass_active {
-        if let (Some(rtt), Some(at)) = (
+    } else if (!input.voice_bypass_active || stream_connecting_or_stuck)
+        && let (Some(rtt), Some(at)) = (
             input.telemetry.last_udp_ping_ms,
             input.telemetry.last_udp_ping_at,
-        ) && rtt >= CRITICAL_PING_MS
-            && input.now.saturating_duration_since(at) < Duration::from_secs(20)
-        {
-            // Critical ping spike (>= 2000ms, e.g., the 5000ms Brazil disconnect bug)
-            Some(format!("Pico crítico de ping UDP ({rtt} ms)"))
-        } else if input.telemetry.voice_timed_out {
+        )
+        && rtt >= CRITICAL_PING_MS
+        && input.now.saturating_duration_since(at) < Duration::from_secs(20)
+    {
+        // Critical ping spike (>= 2000ms, e.g., the 5000ms Brazil disconnect bug)
+        Some(format!("Pico crítico de ping UDP ({rtt} ms)"))
+    } else if !input.voice_bypass_active {
+        if input.telemetry.voice_timed_out {
             Some("Servidor de voz não respondeu (RTC travado)".into())
         } else {
             let disconnects_30s = input
@@ -362,6 +372,7 @@ pub fn evaluate_standby_watch(
     ) {
         return StandbyAction::ResumeTemporary {
             reason: "Nova live detectada — religando túnel automaticamente…".into(),
+            is_freeze_recovery: false,
         };
     }
     let frozen = !telemetry.waiting_for_peer
@@ -382,6 +393,7 @@ pub fn evaluate_standby_watch(
         } else {
             return StandbyAction::ResumeTemporary {
                 reason: "Congelamento detectado no meio da live — religando túnel automaticamente…".into(),
+                is_freeze_recovery: true,
             };
         }
     }
@@ -646,7 +658,7 @@ mod tests {
             tel.watch_phase = phase;
             assert!(matches!(
                 evaluate_standby_watch(now, standby_since, None, true, false, 0, &tel),
-                StandbyAction::ResumeTemporary { .. }
+                StandbyAction::ResumeTemporary { is_freeze_recovery: false, .. }
             ));
         }
     }
@@ -767,7 +779,7 @@ mod tests {
         tel.video_stalled_at = Some(now - Duration::from_secs(2));
         assert!(matches!(
             evaluate_standby_watch(now, standby_since, None, true, false, 0, &tel),
-            StandbyAction::ResumeTemporary { .. }
+            StandbyAction::ResumeTemporary { is_freeze_recovery: true, .. }
         ));
     }
 
@@ -927,5 +939,27 @@ mod tests {
             evaluate_tunnel_stability(&inp),
             StabilityAction::StepDownMtu { next_mtu: 1280, .. }
         ));
+    }
+
+    #[test]
+    fn critical_ping_spike_triggers_failover_while_connecting_even_with_voice_bypass() {
+        let now = Instant::now();
+        let mut tel = RustCordTelemetry::default();
+        tel.watch_phase = WatchPhase::Connecting;
+        tel.last_udp_ping_ms = Some(4500);
+        tel.last_udp_ping_at = Some(now);
+
+        let mut inp = base_input(now, &tel, &[]);
+        inp.voice_bypass_active = true;
+        assert!(matches!(
+            evaluate_tunnel_stability(&inp),
+            StabilityAction::AutoFailover { .. }
+        ));
+
+        // While Idle (or Flowing) direct voice hiccups stay ignored.
+        tel.watch_phase = WatchPhase::Flowing;
+        let mut inp_flowing = base_input(now, &tel, &[]);
+        inp_flowing.voice_bypass_active = true;
+        assert_eq!(evaluate_tunnel_stability(&inp_flowing), StabilityAction::Healthy);
     }
 }
