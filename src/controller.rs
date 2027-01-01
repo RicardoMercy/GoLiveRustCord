@@ -18,7 +18,7 @@ use crate::stability::{
     StabilityInput, StandbyAction, POST_CALL_SHUTDOWN_SECS,
 };
 use crate::wg_sanitize::{
-    config_fingerprint, format_allowed_apps, merge_disallowed_ips,
+    allowed_apps_has_new_entry, config_fingerprint, format_allowed_apps, merge_disallowed_ips,
     resolve_discord_disallowed_ips_detailed, rustcord_allowed_apps_with_live_paths,
     sanitize_wireguard_config, SanitizeOptions,
 };
@@ -123,6 +123,7 @@ pub enum ControllerCmd {
     SwitchToNextRoute { avoid_current: bool, auto_reason: Option<String> },
     StepDownMtu { next_mtu: u16, reason: String },
     ReloadVoiceBypass,
+    ReloadAllowedApps,
     DisableVoiceDirectBypass { reason: String },
     ToggleAvoidKey { key_hash: String, label: String, switch_if_active: bool },
     ClearAvoidedKeys,
@@ -618,6 +619,7 @@ fn worker_loop(
     let mut active_route_key_hash: Option<String> = None;
     let mut active_route_key_label: Option<String> = None;
     let mut active_route_is_shared = false;
+    let mut active_allowed_apps = String::new();
     let mut tailer = RustCordLogTailer::new();
     let mut ws_tailer = WireSockLogTailer::new(runtime_log_path(&data_dir));
     let mut last_env_check = Instant::now();
@@ -759,6 +761,8 @@ fn worker_loop(
                     rustcord_seen_while_active = false;
                     rustcord_closed_since = None;
                     last_shared_ip_check = None;
+                    auto_triggered_for_stream = None;
+                    tailer.clear_zero_flow_stall_streak();
                     if let Ok(mut s) = state.lock() {
                         s.voice_direct_ips.clear();
                     }
@@ -768,6 +772,7 @@ fn worker_loop(
                         active_route_key_hash = None;
                         active_route_key_label = None;
                         active_route_is_shared = false;
+                        active_allowed_apps.clear();
                         adaptive_locked_continuous = false;
                         standby_recovery_count = 0;
                         standby_idle_since = None;
@@ -1030,6 +1035,7 @@ fn worker_loop(
                                         active_route_key_hash = None;
                                         active_route_key_label = None;
                                         active_route_is_shared = false;
+                                        active_allowed_apps.clear();
                                         logger.info("ativacao", "Troca de rota cancelada pelo usuário.");
                                         if let Ok(mut s) = state.lock() {
                                             s.busy = false;
@@ -1047,6 +1053,7 @@ fn worker_loop(
                                         active_route_key_label =
                                             Some(next_route.key_badge().to_string());
                                         active_route_is_shared = next_route.is_shared_key;
+                                        active_allowed_apps = allowed.clone();
                                         let notice = format!(
                                             "Trocado para {} ({}).",
                                             next_route.name,
@@ -1103,6 +1110,7 @@ fn worker_loop(
                                                 active_route_key_label =
                                                     Some(act.key_label.clone());
                                                 active_route_is_shared = act.is_shared_key;
+                                                active_allowed_apps = act.allowed_apps;
                                                 active_handle = Some(act.handle);
                                                 if let Ok(mut s) = state.lock() {
                                                     s.busy = false;
@@ -1342,7 +1350,7 @@ fn worker_loop(
                         s.rustcord_pids = pids;
                         s.wiresock = ws;
                         s.external_ws = ext.clone();
-                        s.generated_allowed_apps = allowed;
+                        s.generated_allowed_apps = allowed.clone();
                         s.settings.start_with_windows = auto_now;
 
                         let is_standby = active_handle.as_ref().is_some_and(|h| h.paused);
@@ -1362,6 +1370,19 @@ fn worker_loop(
                         }
                     }
                     last_env_check = Instant::now();
+                    if active_handle
+                        .as_ref()
+                        .is_some_and(|h| !h.paused && h.started_at.elapsed() >= Duration::from_secs(5))
+                        && !active_allowed_apps.is_empty()
+                        && allowed_apps_has_new_entry(&active_allowed_apps, &allowed)
+                        && tailer.telemetry.watch_phase == WatchPhase::Idle
+                        && tailer
+                            .telemetry
+                            .last_stream_drop_at
+                            .is_none_or(|t| Instant::now().saturating_duration_since(t) >= Duration::from_secs(8))
+                    {
+                        let _ = self_tx.send(ControllerCmd::ReloadAllowedApps);
+                    }
                     if changed {
                         refresh_logs(&state, &logger);
                         notify(&state, &mut last_tray_sig);
@@ -1569,6 +1590,7 @@ fn worker_loop(
                             active_route_key_hash = Some(act.key_hash.clone());
                             active_route_key_label = Some(act.key_label.clone());
                             active_route_is_shared = act.is_shared_key;
+                            active_allowed_apps = act.allowed_apps;
                             active_handle = Some(act.handle);
                             if let Ok(mut s) = state.lock() {
                                 s.busy = false;
@@ -1822,6 +1844,7 @@ fn worker_loop(
                         active_route_key_hash = None;
                         active_route_key_label = None;
                         active_route_is_shared = false;
+                        active_allowed_apps.clear();
                         logger.info("ativacao", "Troca de rota cancelada pelo usuário.");
                         if let Ok(mut s) = state.lock() {
                             s.busy = false;
@@ -1838,6 +1861,7 @@ fn worker_loop(
                         active_route_key_hash = Some(next_route.key_hash.clone());
                         active_route_key_label = Some(next_route.key_badge().to_string());
                         active_route_is_shared = next_route.is_shared_key;
+                        active_allowed_apps = allowed.clone();
                         let notice = if let Some(r) = auto_reason {
                             format!("{r} → agora em {} ({})", next_route.name, next_route.key_badge())
                         } else if avoid_current {
@@ -1895,6 +1919,7 @@ fn worker_loop(
                                 active_route_key_hash = Some(act.key_hash.clone());
                                 active_route_key_label = Some(act.key_label.clone());
                                 active_route_is_shared = act.is_shared_key;
+                                active_allowed_apps = act.allowed_apps;
                                 active_handle = Some(act.handle);
                                 if let Ok(mut s) = state.lock() {
                                     s.busy = false;
@@ -2052,6 +2077,7 @@ fn worker_loop(
                         active_route_key_hash = None;
                         active_route_key_label = None;
                         active_route_is_shared = false;
+                        active_allowed_apps.clear();
                         logger.info("ativacao", "Ajuste de MTU cancelado pelo usuário.");
                         if let Ok(mut s) = state.lock() {
                             s.busy = false;
@@ -2062,6 +2088,7 @@ fn worker_loop(
                             s.last_notice = None;
                         }
                     } else if reload_ok {
+                        active_allowed_apps = allowed.clone();
                         tailer.reset_stream_timers();
                         last_flow_log_at = None;
                         logger.info(
@@ -2124,6 +2151,7 @@ fn worker_loop(
                                 active_route_key_hash = Some(act.key_hash.clone());
                                 active_route_key_label = Some(act.key_label.clone());
                                 active_route_is_shared = act.is_shared_key;
+                                active_allowed_apps = act.allowed_apps;
                                 active_handle = Some(act.handle);
                                 logger.info(
                                     "config",
@@ -2260,6 +2288,7 @@ fn worker_loop(
                             ws_tailer.reset_for_new_session();
                             if handle.reload_config(&logger, None).is_ok() {
                                 voice_bypass_active_on_tunnel = true;
+                                active_allowed_apps = allowed.clone();
                                 logger.info(
                                     "config",
                                     format!(
@@ -2270,6 +2299,95 @@ fn worker_loop(
                                             .collect::<Vec<_>>()
                                             .join(", ")
                                     ),
+                                );
+                                refresh_logs(&state, &logger);
+                                notify(&state, &mut last_tray_sig);
+                            }
+                        }
+                    }
+                }
+                ControllerCmd::ReloadAllowedApps => {
+                    let can_reload = active_handle
+                        .as_ref()
+                        .is_some_and(|h| !h.paused && h.started_at.elapsed() >= Duration::from_secs(5))
+                        && tailer.telemetry.watch_phase == WatchPhase::Idle
+                        && tailer
+                            .telemetry
+                            .last_stream_drop_at
+                            .is_none_or(|t| Instant::now().saturating_duration_since(t) >= Duration::from_secs(8));
+                    if !can_reload {
+                        continue;
+                    }
+                    let (settings_now, routes_now, cooldowns_now, rc_opt, rc_pids_now) = {
+                        let s = state.lock().unwrap();
+                        (
+                            s.settings.clone(),
+                            s.routes.clone(),
+                            s.cooldown_route_ids.clone(),
+                            s.rustcord.clone(),
+                            s.rustcord_pids.clone(),
+                        )
+                    };
+                    let live_paths = live_rustcord_proc_paths(&rc_pids_now);
+                    let allowed = format_allowed_apps(&rustcord_allowed_apps_with_live_paths(
+                        rc_opt.as_ref().map(|r| r.exe_path.as_path()),
+                        &live_paths,
+                    ))
+                    .unwrap_or_else(|_| "rustcord.exe".into());
+                    if !allowed_apps_has_new_entry(&active_allowed_apps, &allowed) {
+                        continue;
+                    }
+                    let Some(route) = active_route_id
+                        .as_ref()
+                        .and_then(|rid| routes_now.iter().find(|r| &r.id == rid))
+                        .or_else(|| {
+                            resolve_selected_route_with_cooldown(
+                                &routes_now,
+                                &settings_now,
+                                &cooldowns_now,
+                            )
+                        })
+                        .cloned()
+                    else {
+                        continue;
+                    };
+                    let dns_res = resolve_discord_disallowed_ips_detailed(
+                        settings_now.tunnel_ipv6,
+                        settings_now.keep_gateway_direct,
+                    );
+                    let eff_voice_ips = effective_voice_bypass_ips(
+                        &voice_udp_ips,
+                        &route.endpoint_host,
+                        settings_now.keep_gateway_direct,
+                        voice_bypass_disabled_for_call,
+                    );
+                    let target_mtu = settings_now.mtu.clamp(
+                        crate::ping::SAFE_WG_MTU,
+                        crate::ping::DEFAULT_WG_MTU,
+                    );
+                    if let Ok(sanitized) = sanitize_wireguard_config(
+                        &route.raw_config,
+                        &allowed,
+                        &SanitizeOptions {
+                            tunnel_ipv6: settings_now.tunnel_ipv6,
+                            mtu: Some(target_mtu),
+                            keepalive: Some(10),
+                            disallowed_ips: merge_disallowed_ips(dns_res.cidr_list, &eff_voice_ips),
+                        },
+                    ) {
+                        let cfg_path = wiresock_config_path(&data_dir);
+                        if fs::write(&cfg_path, sanitized.as_bytes()).is_ok()
+                            && let Some(ref mut handle) = active_handle
+                        {
+                            ws_tailer.reset_for_new_session();
+                            if handle.reload_config(&logger, None).is_ok() {
+                                active_allowed_apps = allowed.clone();
+                                if let Ok(mut s) = state.lock() {
+                                    s.generated_allowed_apps = allowed;
+                                }
+                                logger.info(
+                                    "config",
+                                    "Executável vivo do RustCord atualizado em segundo plano — túnel recarregado sem reiniciar o RustCord.",
                                 );
                                 refresh_logs(&state, &logger);
                                 notify(&state, &mut last_tray_sig);
@@ -2379,6 +2497,7 @@ fn worker_loop(
                         active_route_key_hash = None;
                         active_route_key_label = None;
                         active_route_is_shared = false;
+                        active_allowed_apps.clear();
                         if let Ok(mut s) = state.lock() {
                             s.busy = false;
                             s.busy_message = None;
@@ -2388,6 +2507,7 @@ fn worker_loop(
                             s.last_notice = None;
                         }
                     } else if reload_ok {
+                        active_allowed_apps = allowed.clone();
                         tailer.reset_stream_timers();
                         last_flow_log_at = None;
                         if let Ok(mut s) = state.lock() {
@@ -2437,6 +2557,7 @@ fn worker_loop(
                                 active_route_key_hash = Some(act.key_hash.clone());
                                 active_route_key_label = Some(act.key_label.clone());
                                 active_route_is_shared = act.is_shared_key;
+                                active_allowed_apps = act.allowed_apps;
                                 active_handle = Some(act.handle);
                                 if let Ok(mut s) = state.lock() {
                                     s.busy = false;
@@ -2582,6 +2703,7 @@ fn worker_loop(
                             stream_seen_while_active = false;
                             active_idle_since = None;
                             voice_bypass_active_on_tunnel = false;
+                            active_allowed_apps.clear();
                             if let Ok(mut s) = state.lock() {
                                 s.busy = false;
                                 s.busy_message = None;
@@ -2712,6 +2834,7 @@ fn worker_loop(
                                             } else {
                                                 voice_bypass_active_on_tunnel =
                                                     !eff_voice_ips.is_empty();
+                                                active_allowed_apps = allowed.clone();
                                             }
                                         }
                                     }
@@ -2731,6 +2854,7 @@ fn worker_loop(
                         active_route_key_hash = None;
                         active_route_key_label = None;
                         active_route_is_shared = false;
+                        active_allowed_apps.clear();
                         adaptive_locked_continuous = false;
                         standby_recovery_count = 0;
                         standby_idle_since = None;
@@ -2789,6 +2913,7 @@ fn worker_loop(
                         active_route_key_hash = None;
                         active_route_key_label = None;
                         active_route_is_shared = false;
+                        active_allowed_apps.clear();
                         adaptive_locked_continuous = false;
                         standby_recovery_count = 0;
                         standby_idle_since = None;
@@ -2835,6 +2960,7 @@ fn worker_loop(
                         active_route_key_hash = None;
                         active_route_key_label = None;
                         active_route_is_shared = false;
+                        active_allowed_apps.clear();
                         adaptive_locked_continuous = false;
                         standby_recovery_count = 0;
                         standby_idle_since = None;
@@ -2901,6 +3027,7 @@ fn worker_loop(
                         active_route_key_hash = None;
                         active_route_key_label = None;
                         active_route_is_shared = false;
+                        active_allowed_apps.clear();
                         adaptive_locked_continuous = false;
                         standby_recovery_count = 0;
                         standby_idle_since = None;
@@ -2946,6 +3073,7 @@ fn worker_loop(
                         active_route_key_hash = None;
                         active_route_key_label = None;
                         active_route_is_shared = false;
+                        active_allowed_apps.clear();
                         adaptive_locked_continuous = false;
                         standby_recovery_count = 0;
                         standby_idle_since = None;
@@ -3274,6 +3402,7 @@ fn worker_loop(
             active_route_key_hash = None;
             active_route_key_label = None;
             active_route_is_shared = false;
+            active_allowed_apps.clear();
             adaptive_locked_continuous = false;
             standby_recovery_count = 0;
             standby_idle_since = None;
@@ -3862,6 +3991,7 @@ struct ActivatedTunnel {
     rc_info: RustCordInstall,
     rc_pids: Vec<u32>,
     voice_bypass_active: bool,
+    allowed_apps: String,
 }
 
 fn live_rustcord_proc_paths(pids: &[u32]) -> Vec<PathBuf> {
@@ -4149,6 +4279,7 @@ fn activate_flow(
         rc_info: rc,
         rc_pids: final_rc_pids,
         voice_bypass_active: !eff_voice_ips.is_empty(),
+        allowed_apps,
     })
 }
 

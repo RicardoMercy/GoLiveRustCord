@@ -1438,16 +1438,38 @@ fn log_slice_has_handshake(log_path: &Path, start_offset: u64) -> bool {
         return false;
     };
     let len = f.metadata().map(|m| m.len()).unwrap_or(0);
-    if len <= start_offset {
+    let effective_offset = if len < start_offset { 0 } else { start_offset };
+    if len <= effective_offset {
         return false;
     }
-    let _ = f.seek(SeekFrom::Start(start_offset));
+    let _ = f.seek(SeekFrom::Start(effective_offset));
     let mut buf = Vec::new();
     if f.read_to_end(&mut buf).is_err() {
         return false;
     }
     let txt = String::from_utf8_lossy(&buf).to_ascii_lowercase();
     txt.contains("handshake response received") || txt.contains("handshake completed")
+}
+
+/// Runs inside the elevated SYSTEM supervisor so even an elevated `rustcord.exe` renamed
+/// during an in-place auto-update gets appended to `#@ws:AllowedApps` automatically.
+fn augment_supervisor_config_for_live_rustcord(cfg_path: &Path) {
+    if win32::is_reparse_point(cfg_path) {
+        return;
+    }
+    let live_paths: Vec<PathBuf> = win32::enumerate_processes_by_name("rustcord.exe")
+        .into_iter()
+        .filter_map(|(_, p)| p)
+        .collect();
+    if live_paths.is_empty() {
+        return;
+    }
+    let Ok(raw) = fs::read_to_string(cfg_path) else {
+        return;
+    };
+    if let Some(updated) = crate::wg_sanitize::augment_config_allowed_apps(&raw, &live_paths) {
+        write_atomic(cfg_path, &updated);
+    }
 }
 
 fn run_supervisor_inner(
@@ -1491,6 +1513,7 @@ fn run_supervisor_inner(
         write_atomic(&result_path, &format!("1\nGOLIVE_WIRESOCK_DIRECT_ERROR: {e}"));
         return;
     }
+    augment_supervisor_config_for_live_rustcord(&cfg_path);
 
     // Honor a cancel request that arrived while the service/elevation was still starting!
     if stop_flag.exists()
@@ -1651,6 +1674,7 @@ fn run_supervisor_inner(
                     );
                     continue;
                 }
+                augment_supervisor_config_for_live_rustcord(&cfg_path);
                 if let Some(mut c) = child.take() {
                     let _ = c.kill();
                     let _ = c.wait();
@@ -2436,5 +2460,20 @@ Installers:
             r"C:\Users\alice\AppData\Local\Temp\..\golive-rustcord-restore-123.json"
         ))
         .is_err());
+    }
+
+    #[test]
+    fn log_slice_has_handshake_handles_truncation_past_start_offset() {
+        let p = std::env::temp_dir().join(format!(
+            "golive-hs-trunc-test-{}.log",
+            std::process::id()
+        ));
+        let _ = fs::write(
+            &p,
+            "2027-01-01 {\"message\":\"[TUN]: Handshake response received from 1.2.3.4 : 51820\"}\n",
+        );
+        // Simulate log having been >2MB and truncated back to byte 0 before writing the handshake.
+        assert!(log_slice_has_handshake(&p, 2_000_000));
+        let _ = fs::remove_file(&p);
     }
 }

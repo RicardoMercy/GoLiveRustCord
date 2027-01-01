@@ -199,7 +199,7 @@ impl RustCordLogTailer {
 
     pub fn poll(&mut self) -> (Vec<ParsedLogEvent>, bool) {
         let mut events = Vec::new();
-        let was_initialized = self.initialized;
+        let mut was_initialized = self.initialized;
 
         if !self.initialized || self.last_path_check.elapsed().as_secs() >= 5 {
             self.last_path_check = Instant::now();
@@ -208,7 +208,9 @@ impl RustCordLogTailer {
                     self.current_path = Some(latest.clone());
                     self.offset = 0;
                     self.partial.clear();
+                    self.reset_session_state();
                     self.initialized = false;
+                    was_initialized = false;
                 }
             }
         }
@@ -2028,5 +2030,24 @@ mod tests {
         tailer.reset_stream_timers();
         assert_eq!(tailer.telemetry.watch_phase, WatchPhase::Idle);
         assert!(tailer.telemetry.watch_connected_at.is_none());
+    }
+
+    #[test]
+    fn switching_log_path_clears_previous_session_state() {
+        let mut tailer = RustCordLogTailer::new();
+        let t0 = Instant::now();
+        tailer.initialized = true;
+        tailer.current_path = Some(PathBuf::from(r"C:\fake\rustcord-old.log"));
+        tailer.apply_event(&ParsedLogEvent::VoiceConnected, t0);
+        tailer.apply_event(&ParsedLogEvent::WatchConnected(Some("7".into())), t0);
+        assert!(tailer.telemetry.voice_connected);
+        assert_eq!(tailer.telemetry.watch_phase, WatchPhase::Connected);
+
+        let (_, is_backfill) = tailer.poll();
+        if tailer.current_path.as_deref() != Some(std::path::Path::new(r"C:\fake\rustcord-old.log")) {
+            assert!(is_backfill);
+            assert!(!tailer.telemetry.voice_connected);
+            assert_eq!(tailer.telemetry.watch_phase, WatchPhase::Idle);
+        }
     }
 }

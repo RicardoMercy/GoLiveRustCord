@@ -145,6 +145,88 @@ pub fn rustcord_allowed_apps_with_live_paths(
     apps
 }
 
+/// Returns true only when `next` contains at least one AllowedApps entry not already in `current`
+/// (case-insensitive, trimmed). Avoids pointless reloads when RustCord exits or reverts to default name.
+pub fn allowed_apps_has_new_entry(current: &str, next: &str) -> bool {
+    let existing: BTreeSet<String> = current
+        .split(',')
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    next.split(',')
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .any(|entry| !existing.contains(&entry))
+}
+
+/// Safely appends any missing validated live RustCord process paths (e.g., an elevated
+/// `rustcord.exe.old` readable only by the SYSTEM supervisor) to `#@ws:AllowedApps = ...`
+/// inside an already-sanitized WireSock config. Returns `None` when nothing needs to change.
+pub fn augment_config_allowed_apps(
+    raw_config: &str,
+    live_proc_paths: &[std::path::PathBuf],
+) -> Option<String> {
+    if live_proc_paths.is_empty() {
+        return None;
+    }
+    let extra_candidates = rustcord_allowed_apps_with_live_paths(None, live_proc_paths);
+    let extra_valid: Vec<String> = extra_candidates
+        .into_iter()
+        .filter(|e| !e.eq_ignore_ascii_case("rustcord.exe") || !live_proc_paths.is_empty())
+        .collect();
+    if extra_valid.is_empty() {
+        return None;
+    }
+    let sep = if raw_config.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let mut changed = false;
+    let mut lines: Vec<String> = raw_config
+        .split('\n')
+        .map(|line| {
+            let stripped = line.trim_end_matches('\r');
+            let lower = stripped.trim().to_ascii_lowercase();
+            if is_ws_directive(&lower, "allowedapps")
+                && let Some((_, current_val)) = stripped.split_once('=')
+            {
+                let current_trimmed = current_val.trim();
+                let mut combined: Vec<String> = current_trimmed
+                    .split(',')
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                let mut seen: BTreeSet<String> =
+                    combined.iter().map(|s| s.to_ascii_lowercase()).collect();
+                let mut added_any = false;
+                for cand in &extra_valid {
+                    let key = cand.to_ascii_lowercase();
+                    if seen.insert(key) {
+                        combined.push(cand.clone());
+                        added_any = true;
+                    }
+                }
+                if added_any && let Ok(formatted) = format_allowed_apps(&combined) {
+                    changed = true;
+                    return format!("#@ws:AllowedApps = {formatted}");
+                }
+            }
+            stripped.to_string()
+        })
+        .collect();
+    if !changed {
+        return None;
+    }
+    // Preserve absence of trailing newline if original had none
+    let mut out = lines.join(sep);
+    if raw_config.ends_with('\n') && !out.ends_with('\n') {
+        out.push_str(sep);
+    }
+    let _ = &mut lines;
+    Some(out)
+}
+
 pub fn parse_endpoint(raw: &str) -> Option<ParsedEndpoint> {
     for line in raw.lines() {
         let trimmed = line.trim();
@@ -839,5 +921,37 @@ AllowedApps = DiscordCanary.exe
             formatted,
             r"C:\Users\TestUser\AppData\Local\Programs\RustCord\rustcord.exe, rustcord.exe, C:\Users\TestUser\AppData\Local\Programs\RustCord\rustcord.exe.old, rustcord.exe.old"
         );
+    }
+
+    #[test]
+    fn allowed_apps_has_new_entry_only_triggers_on_additions() {
+        assert!(!allowed_apps_has_new_entry(
+            r"C:\Apps\rustcord.exe, rustcord.exe",
+            r"rustcord.exe, C:\APPS\RUSTCORD.EXE"
+        ));
+        assert!(!allowed_apps_has_new_entry(
+            r"C:\Apps\rustcord.exe, rustcord.exe, C:\Apps\rustcord.exe.old, rustcord.exe.old",
+            r"C:\Apps\rustcord.exe, rustcord.exe"
+        ));
+        assert!(allowed_apps_has_new_entry(
+            r"C:\Apps\rustcord.exe, rustcord.exe",
+            r"C:\Apps\rustcord.exe, rustcord.exe, C:\Apps\rustcord.exe.old, rustcord.exe.old"
+        ));
+    }
+
+    #[test]
+    fn augment_config_allowed_apps_appends_missing_renamed_path_and_noops_when_present() {
+        let base = "[Interface]\r\nPrivateKey = A=\r\nAddress = 10.2.0.2/32\r\n\r\n[Peer]\r\nPublicKey = B=\r\nAllowedIPs = 0.0.0.0/0\r\nEndpoint = 1.2.3.4:51820\r\n#@ws:AllowedApps = C:\\Apps\\RustCord\\rustcord.exe, rustcord.exe\r\n";
+        let renamed = vec![
+            std::path::PathBuf::from(r"\\?\C:\Apps\RustCord\rustcord.exe.old"),
+            std::path::PathBuf::from(r"C:\Windows\System32\cmd.exe"),
+        ];
+        let updated = augment_config_allowed_apps(base, &renamed).expect("should append .old");
+        assert!(updated.contains(
+            "#@ws:AllowedApps = C:\\Apps\\RustCord\\rustcord.exe, rustcord.exe, C:\\Apps\\RustCord\\rustcord.exe.old, rustcord.exe.old\r\n"
+        ));
+        assert!(!updated.contains("cmd.exe"));
+        // Second pass with same live path is a strict no-op
+        assert!(augment_config_allowed_apps(&updated, &renamed).is_none());
     }
 }
