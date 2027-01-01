@@ -718,7 +718,13 @@ impl RustCordLogTailer {
                         self.telemetry.last_event_summary =
                             format!("Sua Go Live fluindo: {codec} {resolution} {fps}fps {kbps}kbps");
                     }
-                } else if *keyframe_requests >= 9 {
+                } else if *keyframe_requests >= 9
+                    || (self.telemetry.peak_stream_kbps == 0
+                        && *keyframe_requests >= 3
+                        && self.telemetry.watch_connected_at.is_some_and(|c| {
+                            now.saturating_duration_since(c) >= Duration::from_secs(15)
+                        }))
+                {
                     self.telemetry.watch_phase = WatchPhase::StuckZeroKbps;
                     if self.telemetry.stuck_since.is_none() {
                         self.telemetry.stuck_since = Some(now);
@@ -764,7 +770,13 @@ impl RustCordLogTailer {
                     self.telemetry.last_event_summary =
                         format!("Stream OK: {codec} {resolution} {fps}fps {kbps}kbps");
                 } else if *fps == 0
-                    && ((self.telemetry.peak_stream_kbps == 0 && *keyframe_requests >= 6)
+                    && ((self.telemetry.peak_stream_kbps == 0
+                        && *kbps == 0
+                        && (*keyframe_requests >= 6
+                            || (*keyframe_requests >= 3
+                                && self.telemetry.watch_connected_at.is_some_and(|c| {
+                                    now.saturating_duration_since(c) >= Duration::from_secs(15)
+                                }))))
                         || (delta >= 4 && (new_drops || self.telemetry.video_stalled_at.is_some())))
                 {
                     self.telemetry.watch_phase = WatchPhase::StuckZeroKbps;
@@ -1836,5 +1848,69 @@ mod tests {
         assert_eq!(tailer.telemetry.voice_disconnect_count, 2);
         assert_eq!(tailer.telemetry.voice_disconnect_times.len(), 2);
         assert!(tailer.telemetry.voice_timed_out);
+    }
+
+    #[test]
+    fn watch_stats_0fps_0kbps_after_15s_with_slow_keyframe_requests_marks_stuck() {
+        let mut tailer = RustCordLogTailer::new();
+        let t0 = Instant::now();
+        tailer.apply_event(&ParsedLogEvent::WatchConnected(Some("14".into())), t0);
+        // +8s: kf=3 still within initial grace (<15s) -> stays Connected
+        tailer.apply_event(
+            &ParsedLogEvent::WatchStats {
+                codec: "H264".into(),
+                resolution: "1920x1080".into(),
+                fps: 0,
+                kbps: 0,
+                dropped: 0,
+                keyframe_requests: 3,
+            },
+            t0 + Duration::from_secs(8),
+        );
+        assert_eq!(tailer.telemetry.watch_phase, WatchPhase::Connected);
+        assert!(tailer.telemetry.stuck_since.is_none());
+
+        // +18s: kf=4 after 15s stuck at 0fps 0kbps -> marks StuckZeroKbps
+        tailer.apply_event(
+            &ParsedLogEvent::WatchStats {
+                codec: "H264".into(),
+                resolution: "1920x1080".into(),
+                fps: 0,
+                kbps: 0,
+                dropped: 0,
+                keyframe_requests: 4,
+            },
+            t0 + Duration::from_secs(18),
+        );
+        assert_eq!(tailer.telemetry.watch_phase, WatchPhase::StuckZeroKbps);
+        assert!(tailer.telemetry.stuck_since.is_some());
+
+        // Static screen after video already flowed (peak_stream_kbps > 0) must not false-trigger
+        let mut flowing = RustCordLogTailer::new();
+        flowing.apply_event(&ParsedLogEvent::WatchConnected(Some("15".into())), t0);
+        flowing.apply_event(
+            &ParsedLogEvent::WatchStats {
+                codec: "H264".into(),
+                resolution: "1920x1080".into(),
+                fps: 30,
+                kbps: 2000,
+                dropped: 0,
+                keyframe_requests: 2,
+            },
+            t0 + Duration::from_secs(2),
+        );
+        flowing.apply_event(
+            &ParsedLogEvent::WatchStats {
+                codec: "H264".into(),
+                resolution: "1920x1080".into(),
+                fps: 0,
+                kbps: 0,
+                dropped: 0,
+                keyframe_requests: 5,
+            },
+            t0 + Duration::from_secs(20),
+        );
+        assert_eq!(flowing.telemetry.watch_phase, WatchPhase::Flowing);
+        assert!(flowing.telemetry.stuck_since.is_none());
     }
 }

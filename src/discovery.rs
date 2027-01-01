@@ -15,6 +15,7 @@ pub struct RustCordInstall {
 /// Validates that a path points to a real `rustcord.exe` without traversal, UNC, or control chars.
 pub fn validate_rustcord_path(raw: &str) -> Option<PathBuf> {
     let trimmed = raw.trim().trim_matches('"');
+    let trimmed = trimmed.strip_prefix(r"\\?\").unwrap_or(trimmed);
     if trimmed.is_empty() {
         return None;
     }

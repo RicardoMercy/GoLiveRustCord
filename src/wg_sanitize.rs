@@ -73,15 +73,71 @@ pub fn format_allowed_apps(paths: &[String]) -> Result<String, String> {
 
 /// Strictly isolates AllowedApps to RustCord only (never touches Discord.exe/Vesktop.exe/Update.exe).
 pub fn rustcord_allowed_apps(exe_path: Option<&Path>) -> Vec<String> {
+    rustcord_allowed_apps_with_live_paths(exe_path, &[])
+}
+
+/// Builds AllowedApps for RustCord, additionally including any safe live process image paths
+/// belonging to running `rustcord.exe` PIDs (e.g., `rustcord.exe.old` after an in-place auto-update
+/// before restart) so WireSock keeps routing the live process seamlessly.
+pub fn rustcord_allowed_apps_with_live_paths(
+    exe_path: Option<&Path>,
+    live_proc_paths: &[std::path::PathBuf],
+) -> Vec<String> {
     let mut apps = Vec::new();
+    let mut seen = BTreeSet::new();
+    let mut push_unique = |s: String| {
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let key = trimmed.to_ascii_lowercase();
+        if seen.insert(key) {
+            apps.push(trimmed.to_string());
+        }
+    };
     if let Some(exe) = exe_path {
         let full = exe.to_string_lossy().to_string();
-        if !full.trim().is_empty() {
-            apps.push(full);
+        let cleaned = full.trim().strip_prefix(r"\\?\").unwrap_or(full.trim());
+        if !cleaned.is_empty() {
+            push_unique(cleaned.to_string());
+            if let Some(name) = Path::new(cleaned).file_name().and_then(|n| n.to_str()) {
+                push_unique(name.to_string());
+            }
         }
-        if let Some(name) = exe.file_name().and_then(|n| n.to_str()) {
-            apps.push(name.to_string());
+    }
+    for proc_path in live_proc_paths {
+        let raw = proc_path.to_string_lossy();
+        let cleaned = raw.trim().strip_prefix(r"\\?\").unwrap_or(raw.trim());
+        if cleaned.is_empty()
+            || cleaned.starts_with(r"\\")
+            || cleaned
+                .chars()
+                .any(|c| c.is_control() || c == '"' || c == ',')
+        {
+            continue;
         }
+        let bytes = cleaned.as_bytes();
+        if bytes.len() < 3 || !bytes[0].is_ascii_alphabetic() || bytes[1] != b':' {
+            continue;
+        }
+        if cleaned[2..].contains(':') {
+            continue;
+        }
+        if cleaned.split(['\\', '/']).any(|seg| seg == "..") {
+            continue;
+        }
+        let fname = Path::new(cleaned)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("");
+        if fname.is_empty()
+            || (!fname.to_ascii_lowercase().contains("rustcord")
+                && !cleaned.to_ascii_lowercase().contains("rustcord"))
+        {
+            continue;
+        }
+        push_unique(cleaned.to_string());
+        push_unique(fname.to_string());
     }
     if apps.is_empty() {
         apps.push("rustcord.exe".to_string());
@@ -748,5 +804,40 @@ AllowedApps = DiscordCanary.exe
         let iface_pos = out.find("[Interface]").unwrap();
         let mtu_pos = out.find("MTU = 1360").unwrap();
         assert!(mtu_pos > iface_pos);
+    }
+
+    #[test]
+    fn allowed_apps_includes_renamed_live_rustcord_image_and_filters_unsafe() {
+        let install = Path::new(r"C:\Users\TestUser\AppData\Local\Programs\RustCord\rustcord.exe");
+        let live = vec![
+            std::path::PathBuf::from(
+                r"\\?\C:\Users\TestUser\AppData\Local\Programs\RustCord\rustcord.exe.old",
+            ),
+            // duplicate differing only by case/prefix
+            std::path::PathBuf::from(
+                r"C:\Users\TestUser\AppData\Local\Programs\RustCord\RUSTCORD.EXE.OLD",
+            ),
+            // non-RustCord recycled PID path (must be ignored)
+            std::path::PathBuf::from(r"C:\Windows\System32\notepad.exe"),
+            // comma injection (must be ignored)
+            std::path::PathBuf::from(
+                r"C:\Users\TestUser\AppData\Local\Programs\RustCord\rustcord,bad.exe",
+            ),
+        ];
+        let apps = rustcord_allowed_apps_with_live_paths(Some(install), &live);
+        assert_eq!(
+            apps,
+            vec![
+                r"C:\Users\TestUser\AppData\Local\Programs\RustCord\rustcord.exe",
+                "rustcord.exe",
+                r"C:\Users\TestUser\AppData\Local\Programs\RustCord\rustcord.exe.old",
+                "rustcord.exe.old",
+            ]
+        );
+        let formatted = format_allowed_apps(&apps).unwrap();
+        assert_eq!(
+            formatted,
+            r"C:\Users\TestUser\AppData\Local\Programs\RustCord\rustcord.exe, rustcord.exe, C:\Users\TestUser\AppData\Local\Programs\RustCord\rustcord.exe.old, rustcord.exe.old"
+        );
     }
 }

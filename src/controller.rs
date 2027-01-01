@@ -19,8 +19,8 @@ use crate::stability::{
 };
 use crate::wg_sanitize::{
     config_fingerprint, format_allowed_apps, merge_disallowed_ips,
-    resolve_discord_disallowed_ips_detailed, rustcord_allowed_apps, sanitize_wireguard_config,
-    SanitizeOptions,
+    resolve_discord_disallowed_ips_detailed, rustcord_allowed_apps_with_live_paths,
+    sanitize_wireguard_config, SanitizeOptions,
 };
 use crate::win32;
 use crate::wiresock::{
@@ -307,13 +307,51 @@ pub fn build_diagnostic_report_from_snapshot(s: &SharedSnapshot) -> String {
             "tunel_ativo: rota='{route_name}' ep={endpoint} chave='{key_label}' compartilhada={is_shared_key} hash={key_hash}\n"
         ));
     }
+    let proc_imgs_suffix = if !s.rustcord_pids.is_empty() {
+        let base_norm = s
+            .rustcord
+            .as_ref()
+            .map(|r| {
+                let raw = r.exe_path.to_string_lossy();
+                raw.trim()
+                    .strip_prefix(r"\\?\")
+                    .unwrap_or(raw.trim())
+                    .to_ascii_lowercase()
+            });
+        let mut imgs = Vec::with_capacity(s.rustcord_pids.len());
+        let mut any_diff = false;
+        for &pid in &s.rustcord_pids {
+            match win32::query_process_image_path(pid) {
+                Some(p) => {
+                    let raw = p.to_string_lossy();
+                    let cleaned = raw.trim().strip_prefix(r"\\?\").unwrap_or(raw.trim());
+                    if base_norm.as_deref() != Some(cleaned.to_ascii_lowercase().as_str()) {
+                        any_diff = true;
+                    }
+                    imgs.push(sanitize_path(cleaned));
+                }
+                None => {
+                    any_diff = true;
+                    imgs.push("<inaccessible>".to_string());
+                }
+            }
+        }
+        if any_diff {
+            format!(" proc_imgs=[{}]", imgs.join(", "))
+        } else {
+            String::new()
+        }
+    } else {
+        String::new()
+    };
     report.push_str(&format!(
-        "rustcord: {} (v{}, log_ver={}, detectado_por={}, pids={:?})\n",
+        "rustcord: {} (v{}, log_ver={}, detectado_por={}, pids={:?}{})\n",
         rc_path,
         rc_ver,
         s.telemetry.detected_version.as_deref().unwrap_or("?"),
         s.rustcord.as_ref().map(|r| r.detected_by).unwrap_or("none"),
-        s.rustcord_pids
+        s.rustcord_pids,
+        proc_imgs_suffix
     ));
     report.push_str(&format!("wiresock_sdk: {} | driver={}\n", ws_ver, ws_drv));
     report.push_str(&format!(
@@ -475,8 +513,10 @@ pub fn spawn_controller(
     let ws_init = detect_wiresock_sdk();
     let ws_cfg_init = wiresock_config_path(&data_dir);
     let ext_init = inspect_wiresock_ownership(&ws_cfg_init, None);
-    let allowed_init = format_allowed_apps(&rustcord_allowed_apps(
+    let live_rc_paths_init = live_rustcord_proc_paths(&pids_init);
+    let allowed_init = format_allowed_apps(&rustcord_allowed_apps_with_live_paths(
         rc_init.as_ref().map(|r| r.exe_path.as_path()),
+        &live_rc_paths_init,
     ))
     .unwrap_or_else(|_| "rustcord.exe".into());
     let init_status = if ext_init.active && !ext_init.owned {
@@ -671,7 +711,7 @@ fn worker_loop(
                 && s.settings.auto_activate_on_block;
             if in_standby || auto_live_in_call {
                 // Fast poll during standby or voice call so zero-click autopilot wakes before WebRTC completes!
-                Duration::from_millis(200)
+                Duration::from_millis(80)
             } else if active_running || s.busy || s.pinging {
                 Duration::from_millis(500)
             } else if auto_live_armed || window_visible.load(Ordering::Relaxed) {
@@ -880,12 +920,13 @@ fn worker_loop(
                                 active_route_id = None;
                             }
                         } else if active_handle.as_ref().is_some_and(|h| !h.paused) {
-                            let (routes_now, cooldowns_now, rc_opt) = {
+                            let (routes_now, cooldowns_now, rc_opt, rc_pids_now) = {
                                 let s = state.lock().unwrap();
                                 (
                                     s.routes.clone(),
                                     s.cooldown_route_ids.clone(),
                                     s.rustcord.clone(),
+                                    s.rustcord_pids.clone(),
                                 )
                             };
                             if let Some(next_route) = resolve_selected_route_with_cooldown(
@@ -908,8 +949,10 @@ fn worker_loop(
                                     }
                                     notify(&state, &mut last_tray_sig);
 
-                                    let allowed = format_allowed_apps(&rustcord_allowed_apps(
+                                    let live_paths = live_rustcord_proc_paths(&rc_pids_now);
+                                    let allowed = format_allowed_apps(&rustcord_allowed_apps_with_live_paths(
                                         rc_opt.as_ref().map(|r| r.exe_path.as_path()),
+                                        &live_paths,
                                     ))
                                     .unwrap_or_else(|_| "rustcord.exe".into());
                                     let dns_res = resolve_discord_disallowed_ips_detailed(
@@ -1255,8 +1298,13 @@ fn worker_loop(
                         .filter(|h| !h.paused)
                         .map(|h| h.wiresock_pid);
                     let ext = inspect_wiresock_ownership_with_procs(&cfg, known_pid, &ws_procs);
-                    let allowed = format_allowed_apps(&rustcord_allowed_apps(
+                    let live_rc_paths: Vec<PathBuf> = rc_procs
+                        .iter()
+                        .filter_map(|(_, p)| p.clone())
+                        .collect();
+                    let allowed = format_allowed_apps(&rustcord_allowed_apps_with_live_paths(
                         rc.as_ref().map(|r| r.exe_path.as_path()),
+                        &live_rc_paths,
                     ))
                     .unwrap_or_else(|_| "rustcord.exe".into());
                     let auto_now = autostart::is_enabled();
@@ -1686,9 +1734,14 @@ fn worker_loop(
                     }
                     notify(&state, &mut last_tray_sig);
 
-                    let rc_opt = state.lock().unwrap().rustcord.clone();
-                    let allowed = format_allowed_apps(&rustcord_allowed_apps(
+                    let (rc_opt, rc_pids_now) = {
+                        let s = state.lock().unwrap();
+                        (s.rustcord.clone(), s.rustcord_pids.clone())
+                    };
+                    let live_paths = live_rustcord_proc_paths(&rc_pids_now);
+                    let allowed = format_allowed_apps(&rustcord_allowed_apps_with_live_paths(
                         rc_opt.as_ref().map(|r| r.exe_path.as_path()),
+                        &live_paths,
                     ))
                     .unwrap_or_else(|_| "rustcord.exe".into());
                     let dns_res = resolve_discord_disallowed_ips_detailed(
@@ -1886,13 +1939,14 @@ fn worker_loop(
                     session_mtu_cap = session_mtu_cap.min(target_mtu);
                     last_mtu_stepdown_at = Some(Instant::now());
 
-                    let (settings_now, routes_now, cooldowns_now, rc_opt) = {
+                    let (settings_now, routes_now, cooldowns_now, rc_opt, rc_pids_now) = {
                         let s = state.lock().unwrap();
                         (
                             s.settings.clone(),
                             s.routes.clone(),
                             s.cooldown_route_ids.clone(),
                             s.rustcord.clone(),
+                            s.rustcord_pids.clone(),
                         )
                     };
                     let Some(route) = active_route_id
@@ -1922,8 +1976,10 @@ fn worker_loop(
                     }
                     notify(&state, &mut last_tray_sig);
 
-                    let allowed = format_allowed_apps(&rustcord_allowed_apps(
+                    let live_paths = live_rustcord_proc_paths(&rc_pids_now);
+                    let allowed = format_allowed_apps(&rustcord_allowed_apps_with_live_paths(
                         rc_opt.as_ref().map(|r| r.exe_path.as_path()),
+                        &live_paths,
                     ))
                     .unwrap_or_else(|_| "rustcord.exe".into());
                     let dns_res = resolve_discord_disallowed_ips_detailed(
@@ -2127,13 +2183,14 @@ fn worker_loop(
                         continue;
                     }
                     reload_voice_bypass_attempted = true;
-                    let (settings_now, routes_now, cooldowns_now, rc_opt) = {
+                    let (settings_now, routes_now, cooldowns_now, rc_opt, rc_pids_now) = {
                         let s = state.lock().unwrap();
                         (
                             s.settings.clone(),
                             s.routes.clone(),
                             s.cooldown_route_ids.clone(),
                             s.rustcord.clone(),
+                            s.rustcord_pids.clone(),
                         )
                     };
                     let Some(route) = active_route_id
@@ -2159,8 +2216,10 @@ fn worker_loop(
                     if eff_voice_ips.is_empty() {
                         continue;
                     }
-                    let allowed = format_allowed_apps(&rustcord_allowed_apps(
+                    let live_paths = live_rustcord_proc_paths(&rc_pids_now);
+                    let allowed = format_allowed_apps(&rustcord_allowed_apps_with_live_paths(
                         rc_opt.as_ref().map(|r| r.exe_path.as_path()),
+                        &live_paths,
                     ))
                     .unwrap_or_else(|_| "rustcord.exe".into());
                     let dns_res = resolve_discord_disallowed_ips_detailed(
@@ -2215,7 +2274,7 @@ fn worker_loop(
                     voice_bypass_active_on_tunnel = false;
                     logger.warn("config", reason);
 
-                    let (settings_now, routes_now, cooldowns_now, rc_opt) = {
+                    let (settings_now, routes_now, cooldowns_now, rc_opt, rc_pids_now) = {
                         let mut s = state.lock().unwrap();
                         s.voice_direct_ips.clear();
                         (
@@ -2223,6 +2282,7 @@ fn worker_loop(
                             s.routes.clone(),
                             s.cooldown_route_ids.clone(),
                             s.rustcord.clone(),
+                            s.rustcord_pids.clone(),
                         )
                     };
                     let Some(route) = active_route_id
@@ -2249,8 +2309,10 @@ fn worker_loop(
                     }
                     notify(&state, &mut last_tray_sig);
 
-                    let allowed = format_allowed_apps(&rustcord_allowed_apps(
+                    let live_paths = live_rustcord_proc_paths(&rc_pids_now);
+                    let allowed = format_allowed_apps(&rustcord_allowed_apps_with_live_paths(
                         rc_opt.as_ref().map(|r| r.exe_path.as_path()),
+                        &live_paths,
                     ))
                     .unwrap_or_else(|_| "rustcord.exe".into());
                     let dns_res = resolve_discord_disallowed_ips_detailed(
@@ -2546,13 +2608,14 @@ fn worker_loop(
                     }
                     notify(&state, &mut last_tray_sig);
 
-                    let (settings_now, routes_now, cooldowns_now, rc_opt) = {
+                    let (settings_now, routes_now, cooldowns_now, rc_opt, rc_pids_now) = {
                         let s = state.lock().unwrap();
                         (
                             s.settings.clone(),
                             s.routes.clone(),
                             s.cooldown_route_ids.clone(),
                             s.rustcord.clone(),
+                            s.rustcord_pids.clone(),
                         )
                     };
                     let route_opt = active_route_id
@@ -2571,8 +2634,10 @@ fn worker_loop(
                     let mut resume_cancelled = cancel_connect.load(Ordering::Acquire);
                     if !resume_cancelled {
                         if let Some(ref route) = route_opt {
-                            let allowed = format_allowed_apps(&rustcord_allowed_apps(
+                            let live_paths = live_rustcord_proc_paths(&rc_pids_now);
+                            let allowed = format_allowed_apps(&rustcord_allowed_apps_with_live_paths(
                                 rc_opt.as_ref().map(|r| r.exe_path.as_path()),
+                                &live_paths,
                             ))
                             .unwrap_or_else(|_| "rustcord.exe".into());
                             let dns_res = resolve_discord_disallowed_ips_detailed(
@@ -3443,11 +3508,13 @@ fn worker_loop(
                         && tailer.telemetry.peak_stream_kbps < 1500
                         && ((tailer.telemetry.watch_phase == WatchPhase::StuckZeroKbps
                             && tailer.telemetry.stuck_since.is_some_and(|s| {
-                                now.saturating_duration_since(s) >= Duration::from_secs(10)
+                                now.saturating_duration_since(s)
+                                    >= Duration::from_secs(crate::stability::STALL_FAILOVER_SECS)
                             }))
                             || (!tailer.telemetry.waiting_for_peer
                                 && tailer.telemetry.video_stalled_at.is_some_and(|s| {
-                                    now.saturating_duration_since(s) >= Duration::from_secs(10)
+                                    now.saturating_duration_since(s)
+                                        >= Duration::from_secs(crate::stability::STALL_FAILOVER_SECS)
                                 }))
                             || (!tailer.telemetry.waiting_for_peer
                                 && tailer.telemetry.pli_storm_since.is_some_and(|s| {
@@ -3770,6 +3837,12 @@ struct ActivatedTunnel {
     voice_bypass_active: bool,
 }
 
+fn live_rustcord_proc_paths(pids: &[u32]) -> Vec<PathBuf> {
+    pids.iter()
+        .filter_map(|&pid| win32::query_process_image_path(pid))
+        .collect()
+}
+
 fn try_capture_voice_udp_ips(
     rc_pids: &[u32],
     watch_phase: &WatchPhase,
@@ -3876,8 +3949,26 @@ fn activate_flow(
     let route = resolve_selected_route_with_cooldown(routes, settings, cooldown_ids)
         .ok_or_else(|| "Nenhuma rota WireGuard disponível.".to_string())?;
 
-    let allowed_apps =
-        format_allowed_apps(&rustcord_allowed_apps(Some(rc.exe_path.as_path())))?;
+    let live_rc_paths = live_rustcord_proc_paths(cached_rc_pids);
+    for p in &live_rc_paths {
+        let raw = p.to_string_lossy();
+        let cleaned = raw.trim().strip_prefix(r"\\?\").unwrap_or(raw.trim());
+        if let Some(fname) = Path::new(cleaned).file_name().and_then(|n| n.to_str())
+            && !fname.eq_ignore_ascii_case("rustcord.exe")
+        {
+            logger.info(
+                "discovery",
+                format!(
+                    "RustCord em execução está com executável renomeado ({}) — incluído automaticamente em AllowedApps.",
+                    sanitize_path(cleaned)
+                ),
+            );
+        }
+    }
+    let allowed_apps = format_allowed_apps(&rustcord_allowed_apps_with_live_paths(
+        Some(rc.exe_path.as_path()),
+        &live_rc_paths,
+    ))?;
     let dns_res = resolve_discord_disallowed_ips_detailed(
         settings.tunnel_ipv6,
         settings.keep_gateway_direct,
