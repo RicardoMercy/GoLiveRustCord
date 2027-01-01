@@ -997,6 +997,7 @@ fn worker_loop(
                                         let cfg_path = wiresock_config_path(&data_dir);
                                         if fs::write(&cfg_path, sanitized.as_bytes()).is_ok() {
                                             ws_tailer.reset_for_new_session();
+                                            tailer.clear_zero_flow_stall_streak();
                                             match handle.reload_config(&logger, Some(&cancel_connect))
                                             {
                                                 Ok(_) => {
@@ -1068,6 +1069,7 @@ fn worker_loop(
                                         let mut restart_settings = new_settings.clone();
                                         restart_settings.selected_route_id = next_route.id.clone();
                                         ws_tailer.reset_for_new_session();
+                                        tailer.clear_zero_flow_stall_streak();
                                         cancel_connect.store(false, Ordering::SeqCst);
                                         match activate_flow(
                                             &data_dir,
@@ -1519,6 +1521,7 @@ fn worker_loop(
                     // Reset WireSock runtime log cursor BEFORE starting so startup lines are captured from byte 0
                     cancel_connect.store(false, Ordering::SeqCst);
                     ws_tailer.reset_for_new_session();
+                    tailer.clear_zero_flow_stall_streak();
                     let result = activate_flow(
                         &data_dir,
                         &settings,
@@ -1786,6 +1789,7 @@ fn worker_loop(
                         if fs::write(&cfg_path, sanitized.as_bytes()).is_ok() {
                             // Capture reload startup lines from byte 0
                             ws_tailer.reset_for_new_session();
+                            tailer.clear_zero_flow_stall_streak();
                             match handle.reload_config(&logger, Some(&cancel_connect)) {
                                 Ok(_) => {
                                     reload_ok = true;
@@ -1857,6 +1861,7 @@ fn worker_loop(
                         let mut restart_settings = settings_now.clone();
                         restart_settings.selected_route_id = next_route.id.clone();
                         ws_tailer.reset_for_new_session();
+                        tailer.clear_zero_flow_stall_streak();
                         cancel_connect.store(false, Ordering::SeqCst);
                         match activate_flow(
                             &data_dir,
@@ -2014,6 +2019,7 @@ fn worker_loop(
                         let cfg_path = wiresock_config_path(&data_dir);
                         if fs::write(&cfg_path, sanitized.as_bytes()).is_ok() {
                             ws_tailer.reset_for_new_session();
+                            tailer.clear_zero_flow_stall_streak();
                             match handle.reload_config(&logger, Some(&cancel_connect)) {
                                 Ok(_) => {
                                     reload_ok = true;
@@ -2084,6 +2090,7 @@ fn worker_loop(
                         let mut restart_settings = settings_now;
                         restart_settings.selected_route_id = route.id.clone();
                         ws_tailer.reset_for_new_session();
+                        tailer.clear_zero_flow_stall_streak();
                         cancel_connect.store(false, Ordering::SeqCst);
                         match activate_flow(
                             &data_dir,
@@ -2342,6 +2349,7 @@ fn worker_loop(
                         let cfg_path = wiresock_config_path(&data_dir);
                         if fs::write(&cfg_path, sanitized.as_bytes()).is_ok() {
                             ws_tailer.reset_for_new_session();
+                            tailer.clear_zero_flow_stall_streak();
                             match handle.reload_config(&logger, Some(&cancel_connect)) {
                                 Ok(_) => reload_ok = true,
                                 Err(e) if e == crate::wiresock::CONNECT_CANCELLED_ERR => {
@@ -2399,6 +2407,7 @@ fn worker_loop(
                         let mut restart_settings = settings_now;
                         restart_settings.selected_route_id = route.id.clone();
                         ws_tailer.reset_for_new_session();
+                        tailer.clear_zero_flow_stall_streak();
                         cancel_connect.store(false, Ordering::SeqCst);
                         match activate_flow(
                             &data_dir,
@@ -3838,9 +3847,17 @@ struct ActivatedTunnel {
 }
 
 fn live_rustcord_proc_paths(pids: &[u32]) -> Vec<PathBuf> {
-    pids.iter()
+    let mut out: Vec<PathBuf> = pids
+        .iter()
         .filter_map(|&pid| win32::query_process_image_path(pid))
-        .collect()
+        .collect();
+    if out.is_empty() {
+        out = win32::enumerate_processes_by_name("rustcord.exe")
+            .into_iter()
+            .filter_map(|(_, p)| p)
+            .collect();
+    }
+    out
 }
 
 fn try_capture_voice_udp_ips(

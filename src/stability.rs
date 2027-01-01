@@ -144,18 +144,28 @@ pub fn evaluate_tunnel_stability(input: &StabilityInput<'_>) -> StabilityAction 
 
     // 4: Large-packet video stall while handshake is healthy — passive PLPMTUD (RFC 8899).
     // Step down MTU on the current route first (even if auto-failover is disabled, since it keeps the route).
+    let repeat_zero_flow = input.telemetry.peak_stream_kbps == 0
+        && input.telemetry.consecutive_zero_flow_stalls >= 1
+        && input.telemetry.last_zero_flow_stall_at.is_some_and(|t| {
+            input.now.saturating_duration_since(t) <= Duration::from_secs(90)
+        });
+    let stall_wait = if repeat_zero_flow {
+        Duration::from_secs(0)
+    } else {
+        Duration::from_secs(STALL_FAILOVER_SECS)
+    };
     let stall_reason: Option<&str> = if input.telemetry.watch_phase == WatchPhase::StuckZeroKbps
         && input
             .telemetry
             .stuck_since
-            .is_some_and(|s| input.now.saturating_duration_since(s) >= Duration::from_secs(STALL_FAILOVER_SECS))
+            .is_some_and(|s| input.now.saturating_duration_since(s) >= stall_wait)
     {
         Some("Stream travada em 0 kbps com VPN ativa")
     } else if !input.telemetry.waiting_for_peer
         && input
             .telemetry
             .video_stalled_at
-            .is_some_and(|s| input.now.saturating_duration_since(s) >= Duration::from_secs(STALL_FAILOVER_SECS))
+            .is_some_and(|s| input.now.saturating_duration_since(s) >= stall_wait)
     {
         Some("Vídeo travado sem quadros novos com VPN ativa")
     } else if !input.telemetry.waiting_for_peer
@@ -901,5 +911,21 @@ mod tests {
         inp.active_mtu = 1280;
         inp.last_mtu_stepdown_at = Some(now - Duration::from_secs(5));
         assert_eq!(evaluate_tunnel_stability(&inp), StabilityAction::Healthy);
+    }
+
+    #[test]
+    fn repeat_zero_flow_stall_triggers_immediate_mtu_stepdown_without_extra_wait() {
+        let now = Instant::now();
+        let mut tel = RustCordTelemetry::default();
+        tel.video_stalled_at = Some(now);
+        tel.consecutive_zero_flow_stalls = 1;
+        tel.last_zero_flow_stall_at = Some(now - Duration::from_secs(12));
+
+        let mut inp = base_input(now, &tel, &[]);
+        inp.active_mtu = 1380;
+        assert!(matches!(
+            evaluate_tunnel_stability(&inp),
+            StabilityAction::StepDownMtu { next_mtu: 1280, .. }
+        ));
     }
 }

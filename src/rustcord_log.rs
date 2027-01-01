@@ -73,6 +73,8 @@ pub struct RustCordTelemetry {
     pub stuck_since: Option<Instant>,
     pub video_stalled_at: Option<Instant>,
     pub last_video_stall_detail: Option<String>,
+    pub consecutive_zero_flow_stalls: u32,
+    pub last_zero_flow_stall_at: Option<Instant>,
     pub last_event_summary: String,
     pub event_counter: u64,
     pub recent_raw_lines: VecDeque<String>,
@@ -127,6 +129,8 @@ impl Default for RustCordTelemetry {
             stuck_since: None,
             video_stalled_at: None,
             last_video_stall_detail: None,
+            consecutive_zero_flow_stalls: 0,
+            last_zero_flow_stall_at: None,
             last_event_summary: "Aguardando eventos do RustCord…".to_string(),
             event_counter: 0,
             recent_raw_lines: VecDeque::with_capacity(MAX_RECENT_RAW_LINES),
@@ -344,6 +348,34 @@ impl RustCordLogTailer {
         self.telemetry.video_flowing_since = None;
         self.telemetry.stuck_since = None;
         self.telemetry.video_stalled_at = None;
+        self.telemetry.consecutive_zero_flow_stalls = 0;
+        self.telemetry.last_zero_flow_stall_at = None;
+    }
+
+    /// Clears the consecutive zero-flow stall streak after changing route, stepping down MTU,
+    /// or starting a fresh tunnel session.
+    pub fn clear_zero_flow_stall_streak(&mut self) {
+        self.telemetry.consecutive_zero_flow_stalls = 0;
+        self.telemetry.last_zero_flow_stall_at = None;
+    }
+
+    fn record_zero_flow_stall_if_applicable(&mut self, now: Instant) {
+        if self.telemetry.peak_stream_kbps == 0
+            && (self.telemetry.video_stalled_at.is_some()
+                || self.telemetry.watch_phase == WatchPhase::StuckZeroKbps)
+        {
+            if self
+                .telemetry
+                .last_zero_flow_stall_at
+                .is_some_and(|t| now.saturating_duration_since(t) <= Duration::from_secs(90))
+            {
+                self.telemetry.consecutive_zero_flow_stalls =
+                    self.telemetry.consecutive_zero_flow_stalls.saturating_add(1);
+            } else {
+                self.telemetry.consecutive_zero_flow_stalls = 1;
+            }
+            self.telemetry.last_zero_flow_stall_at = Some(now);
+        }
     }
 
     fn record_voice_instability(&mut self, reason: String, now: Instant) {
@@ -637,6 +669,8 @@ impl RustCordLogTailer {
                     self.telemetry.watch_phase = WatchPhase::Flowing;
                     self.telemetry.stuck_since = None;
                     self.telemetry.video_stalled_at = None;
+                    self.telemetry.consecutive_zero_flow_stalls = 0;
+                    self.telemetry.last_zero_flow_stall_at = None;
                     if self.telemetry.video_flowing_since.is_none() {
                         self.telemetry.video_flowing_since = Some(now);
                     }
@@ -688,6 +722,8 @@ impl RustCordLogTailer {
                     self.telemetry.watch_phase = WatchPhase::Flowing;
                     self.telemetry.stuck_since = None;
                     self.telemetry.video_stalled_at = None;
+                    self.telemetry.consecutive_zero_flow_stalls = 0;
+                    self.telemetry.last_zero_flow_stall_at = None;
                     if self.telemetry.video_flowing_since.is_none() {
                         self.telemetry.video_flowing_since = Some(now);
                     }
@@ -764,6 +800,8 @@ impl RustCordLogTailer {
                     self.telemetry.watch_phase = WatchPhase::Flowing;
                     self.telemetry.stuck_since = None;
                     self.telemetry.video_stalled_at = None;
+                    self.telemetry.consecutive_zero_flow_stalls = 0;
+                    self.telemetry.last_zero_flow_stall_at = None;
                     if self.telemetry.video_flowing_since.is_none() {
                         self.telemetry.video_flowing_since = Some(now);
                     }
@@ -835,6 +873,7 @@ impl RustCordLogTailer {
                         .as_deref()
                         .is_none_or(|cur| !stream_id.contains(':') || cur.eq_ignore_ascii_case(stream_id));
                 if matches_id || matches_key || fallback_match {
+                    self.record_zero_flow_stall_if_applicable(now);
                     if let Some(r) = reason {
                         self.telemetry.last_stream_drop_reason = Some(r.clone());
                         self.telemetry.last_stream_drop_at = Some(now);
@@ -866,6 +905,7 @@ impl RustCordLogTailer {
                 }
             }
             ParsedLogEvent::WatchStopped => {
+                self.record_zero_flow_stall_if_applicable(now);
                 self.telemetry.watch_phase = WatchPhase::Idle;
                 self.telemetry.is_broadcasting = false;
                 self.telemetry.waiting_for_peer = false;
@@ -1912,5 +1952,50 @@ mod tests {
         );
         assert_eq!(flowing.telemetry.watch_phase, WatchPhase::Flowing);
         assert!(flowing.telemetry.stuck_since.is_none());
+    }
+
+    #[test]
+    fn consecutive_zero_flow_stalls_increment_on_aborted_stalled_streams_and_clear_on_flow() {
+        let mut tailer = RustCordLogTailer::new();
+        let t0 = Instant::now();
+        tailer.apply_event(&ParsedLogEvent::WatchConnected(Some("8".into())), t0);
+        tailer.apply_event(
+            &ParsedLogEvent::GoLiveVideoStalled {
+                detail: "0 rejected H264/RTX packets, 0 routed packets (0 unknown SSRC), 0 incomplete pictures, 0 complete before DAVE".into(),
+            },
+            t0 + Duration::from_secs(10),
+        );
+        tailer.apply_event(&ParsedLogEvent::WatchStopped, t0 + Duration::from_secs(12));
+        assert_eq!(tailer.telemetry.consecutive_zero_flow_stalls, 1);
+        assert!(tailer.telemetry.last_zero_flow_stall_at.is_some());
+
+        // Second aborted stream with zero flow increments the streak
+        tailer.apply_event(
+            &ParsedLogEvent::WatchConnected(Some("10".into())),
+            t0 + Duration::from_secs(15),
+        );
+        tailer.apply_event(
+            &ParsedLogEvent::GoLiveVideoStalled {
+                detail: "0 rejected H264/RTX packets, 0 routed packets (0 unknown SSRC), 0 incomplete pictures, 0 complete before DAVE".into(),
+            },
+            t0 + Duration::from_secs(25),
+        );
+        tailer.apply_event(&ParsedLogEvent::WatchStopped, t0 + Duration::from_secs(28));
+        assert_eq!(tailer.telemetry.consecutive_zero_flow_stalls, 2);
+
+        // Video flowing clears the streak immediately
+        tailer.apply_event(
+            &ParsedLogEvent::WatchStats {
+                codec: "H264".into(),
+                resolution: "1920x1080".into(),
+                fps: 30,
+                kbps: 2200,
+                dropped: 0,
+                keyframe_requests: 1,
+            },
+            t0 + Duration::from_secs(35),
+        );
+        assert_eq!(tailer.telemetry.consecutive_zero_flow_stalls, 0);
+        assert!(tailer.telemetry.last_zero_flow_stall_at.is_none());
     }
 }
